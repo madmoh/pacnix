@@ -1536,7 +1536,7 @@ pub fn apply(plan: &Plan, skip: &BTreeSet<String>) -> Result<()> {
 /// The AUR packages that upgrade, before any change, with their records and the
 /// changes that need a confirmation. A host without a local repository has
 /// none yet: the apply after the upgrade builds them.
-pub fn upgrade_builds(g: &Generation) -> Result<Builds> {
+pub fn upgrade_builds(g: &Generation, plan: Option<&Plan>) -> Result<Builds> {
     if !is_builder(g) || !Path::new(REPO).join("pacnix-local.db.tar.gz").exists() {
         return Ok(Builds::default());
     }
@@ -1547,30 +1547,36 @@ pub fn upgrade_builds(g: &Generation) -> Result<Builds> {
     let (local, aur) = (local_dirs(g), built_aur(g));
     let built: Vec<String> = local_sources().into_keys().filter(|n| !aur.contains(n)).collect();
     let ignore: Vec<&str> = g.m.packages.providers.keys().chain(g.m.packages.versions.keys()).chain(local.keys()).chain(&built).map(String::as_str).collect();
-    let mut c = as_builder(&["aur", "sync", "--no-view", "--upgrades", "--no-build"]);
+    // Choose upgrade targets before resolving dependencies. A package planned
+    // for removal can still be needed to build another package.
+    let inst = installed()?;
+    let mut versions = pruned();
+    versions.retain(|n, v| inst.get(n).is_some_and(|i| &i.version == v));
+    versions.extend(repo_db(g)?.into_iter().map(|i| (i.name, i.version)));
+    let candidates: String = versions.into_iter()
+        .filter(|(n, _)| !ignore.contains(&n.as_str()) &&
+            (!plan.is_some_and(|p| p.remove.binary_search(n).is_ok()) || aur.binary_search(n).is_ok()))
+        .map(|(n, v)| format!("{n}\t{v}\n"))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Builds::default());
+    }
+    use std::io::Write;
+    let mut v = cmd("aur", &["vercmp", "--quiet"]);
+    let mut child = v.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    child.stdin.take().context("aur vercmp")?.write_all(candidates.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(failed(&v, out.status, &String::from_utf8_lossy(&out.stderr).lines().map(String::from).collect::<Vec<_>>()));
+    }
+    if out.stdout.is_empty() {
+        return Ok(Builds::default());
+    }
+    let mut c = as_builder(&["aur", "sync", "--no-view", "--no-build"]);
     if !ignore.is_empty() {
         c.args(["--ignore", &ignore.join(",")]);
     }
-    // aur sync checks the packages of the repository;
-    // aur vercmp checks the installed packages that left it, at the built version, in the same way.
-    let inst = installed()?;
-    let gone: String = pruned()
-        .into_iter()
-        .filter(|(n, v)| inst.get(n).is_some_and(|i| &i.version == v) && !local.contains_key(n) && !built.contains(n) && !ignore.contains(&n.as_str()))
-        .map(|(n, v)| format!("{n}\t{v}\n"))
-        .collect();
-    if !gone.is_empty() {
-        use std::io::Write;
-        let mut v = cmd("aur", &["vercmp", "--quiet"]);
-        let mut child = v.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-        child.stdin.take().context("aur vercmp")?.write_all(gone.as_bytes())?;
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(failed(&v, out.status, &String::from_utf8_lossy(&out.stderr).lines().map(String::from).collect::<Vec<_>>()));
-        }
-        c.args(String::from_utf8_lossy(&out.stdout).split_whitespace());
-    }
-    let dirs = fetch(c.args(AUR_ARGS))?;
+    let dirs = fetch(c.args(AUR_ARGS).args(String::from_utf8_lossy(&out.stdout).split_whitespace()))?;
     Builds::of(dirs.into_iter().map(|d| (d, false)).collect(), &[])
 }
 

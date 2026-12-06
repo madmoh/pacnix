@@ -673,7 +673,7 @@ pub fn summary() {
             let _ = std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, NOTES));
         }
     }
-    for f in &pacnew {
+    for f in pacnew.iter().filter(|f| std::fs::symlink_metadata(f).is_ok()) {
         match f.strip_suffix(".pacsave") {
             Some(original) => say!("• Saved file {f}: the edits of {original} of a removed package."),
             None => say!("• New file {f}: merge it with {}.", f.trim_end_matches(".pacnew")),

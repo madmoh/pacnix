@@ -488,7 +488,7 @@ pub fn apply(ctx: &Ctx, show: bool, upgrade: bool, configure: bool) -> Result<()
         if let Some(b) = &before {
             files::check(ctx, &b.target, &b.files)?;
         }
-        let builds = packages::upgrade_builds(&target)?;
+        let builds = packages::upgrade_builds(&target, before.as_ref().map(|b| &b.packages))?;
         let fetched = match &before {
             Some(b) => packages::fetch_builds(&b.target, &b.packages)?,
             None => packages::Builds::default(),
