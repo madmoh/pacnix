@@ -31,6 +31,11 @@ in
             options = {
               user = mkOption { type = types.str; description = "The user that runs the command. It cannot be root or have the UID 0."; };
               command = mkOption { type = types.listOf types.str; description = "The program, with an absolute path, and its arguments. No shell runs it."; };
+              rebootExitStatus = mkOption {
+                type = types.nullOr (types.ints.between 2 125);
+                default = null;
+                description = "An exit status that means the step needs a reboot. Return it only when this step needs a change that a reboot can make available. Apply skips the action and dependent steps until a later check passes or allows the action.";
+              };
             };
           });
         };

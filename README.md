@@ -298,9 +298,12 @@ The plan shows each change with its item. With `--no-upgrade`, it also shows the
 | 0 | The system agrees with the configuration. |
 | 1 | pacnix stopped, for example at an error in the configuration or at a refused plan. The last line tells if a change was done before the stop. |
 | 4 | The apply is done, but some steps failed. The next apply does them again. |
+| 5 | Setup needs a reboot. Reboot, then run `pacnix apply --no-upgrade`. |
 | 130 | You pressed Ctrl-C. Before the first change, pacnix stops at once. After it, pacnix stops after the current step, and the last line names that step. The next apply does the rest. A second Ctrl-C stops pacnix at once. |
 
 An error in the configuration shows the message of Nix one time, with the file in the flake and its line.
+
+A setup check can set `installNotes.<name>.check.rebootExitStatus` to a code from 2 through 125. Return this code only when the step needs a change that a reboot can make available. For example, a check can compare a feature in the running kernel with the same feature in the kernel that will boot next. If the check returns this code, the step and the steps that need it wait. Other steps continue. An action that prepares a change for the next boot exits with status 0. Its check then reports if a reboot is necessary. Apply shows the steps that wait, and audit shows whether they need a reboot or another apply. Apply checks the live system again. If a step fails in the same run, apply shows the failure and exits with status 4.
 
 When there are no new [Arch Linux news](https://archlinux.org/news/), `apply` shows nothing about them. When the news are not available, `apply` continues without them. The next apply that gets them shows the news since the last read.
 

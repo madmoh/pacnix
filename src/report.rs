@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Seek};
@@ -113,6 +114,15 @@ pub fn check() -> anyhow::Result<()> {
 pub static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The isolated steps that failed in this attempt.
 static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SETUP_REBOOT: AtomicBool = AtomicBool::new(false);
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct SetupDeferral {
+    generation: String,
+    boot_id: String,
+    steps: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -121,6 +131,7 @@ struct Notes {
     last: BTreeMap<String, String>,
     /// The message of each install note without a check that showed.
     manual: BTreeMap<String, String>,
+    setup_deferral: Option<SetupDeferral>,
     /// The notices of the applies, with their time, for the audit: the changes
     /// of AUR packages and the Arch Linux news.
     notices: Vec<(i64, String)>,
@@ -139,6 +150,45 @@ static MANUAL: Mutex<Option<ManualNotes>> = Mutex::new(None);
 
 pub fn install_notes(unchecked: BTreeMap<String, (String, bool)>, ready: Vec<(String, String)>) {
     *MANUAL.lock().unwrap() = Some(ManualNotes { unchecked, ready });
+}
+
+/// Saves the result of the setup checks for audit. Apply always checks the live system.
+pub fn setup_deferrals(generation: &str, steps: Vec<String>) -> anyhow::Result<()> {
+    let mut saved = read_notes();
+    let deferral = if steps.is_empty() {
+        None
+    } else {
+        let boot_id = std::fs::read_to_string(BOOT_ID).context("read the current boot ID")?;
+        Some(SetupDeferral { generation: generation.to_string(), boot_id, steps })
+    };
+    if saved.setup_deferral != deferral {
+        saved.setup_deferral = deferral;
+        write_notes(&saved).context("save the setup steps that wait for a reboot")?;
+    }
+    if let Some(deferral) = saved.setup_deferral {
+        SETUP_REBOOT.store(true, Relaxed);
+        last(format!("• {}", setup_waits(&deferral.steps)));
+    }
+    Ok(())
+}
+
+fn setup_waits(steps: &[String]) -> String {
+    let names = items(steps);
+    match steps.len() {
+        1 => format!("Setup step {names} waits for a reboot."),
+        _ => format!("Setup steps {names} wait for a reboot."),
+    }
+}
+
+fn read_notes() -> Notes {
+    std::fs::read(NOTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_notes(notes: &Notes) -> anyhow::Result<()> {
+    let tmp = format!("{NOTES}.new");
+    std::fs::write(&tmp, serde_json::to_vec(notes)?)?;
+    std::fs::rename(tmp, NOTES)?;
+    Ok(())
 }
 
 /// The install notes of the configuration that show: a note without a check
@@ -374,7 +424,8 @@ fn packages() -> Vec<((&'static str, &'static str), Vec<String>)> {
 /// Returns the exit status.
 pub fn close(verb: &str, ok: bool) -> i32 {
     let failed = FAILED.lock().unwrap().len();
-    let code = if interrupted() { 130 } else if !ok { 1 } else if failed > 0 { 4 } else { 0 };
+    let reboot = SETUP_REBOOT.load(Relaxed);
+    let code = if interrupted() { 130 } else if !ok { 1 } else if failed > 0 { 4 } else if reboot { 5 } else { 0 };
     if !CHANGING.load(Relaxed) {
         if code != 0 {
             say!("• {} stopped before any change. Exit status {code}.", title(verb));
@@ -382,7 +433,7 @@ pub fn close(verb: &str, ok: bool) -> i32 {
         return code;
     }
     let mut groups = packages();
-    if code == 0 || code == 4 {
+    if matches!(code, 0 | 4 | 5) {
         groups.extend(PLANNED.lock().unwrap().iter().filter(|(_, items)| !items.is_empty()).cloned());
     }
     // The items of a kind show by name when it has three or fewer.
@@ -402,15 +453,17 @@ pub fn close(verb: &str, ok: bool) -> i32 {
         })
         .collect();
     let changes = match changes.is_empty() {
-        true if code == 0 || code == 4 => "No changes.".to_string(),
+        true if matches!(code, 0 | 4 | 5) => "No changes.".to_string(),
         true => String::new(),
         false => format!("Changes: {}.", changes.join("; ")),
     };
     let step = RUN.lock().unwrap().as_ref().map(|r| r.0.clone()).unwrap_or_default();
+    let resume = "Reboot, then run pacnix apply --no-upgrade.";
     gap();
     match code {
         0 => say!("• {} done. {changes} Exit status 0.", title(verb)),
-        4 => say!("• {} done, but {} failed. {changes} The next apply does the failed steps again. Exit status 4.", title(verb), crate::count(failed, "step")),
+        4 => say!("• {} done, but {} failed. {changes} {} Exit status 4.", title(verb), crate::count(failed, "step"), if reboot { resume } else { "The next apply does the failed steps again." }),
+        5 => say!("• Apply needs a reboot to finish setup. {changes} {resume} Exit status 5."),
         _ => say!(
             "• {} {} at the step: {step}. The steps before it are done.{}{changes} Run pacnix {verb} again to complete it. Exit status {code}.",
             title(verb),
@@ -557,6 +610,7 @@ pub fn remember(step: &str, e: anyhow::Error) -> anyhow::Error {
 /// Starts a new attempt without failed steps.
 pub fn reset() {
     FAILED.lock().unwrap().clear();
+    SETUP_REBOOT.store(false, Relaxed);
 }
 
 /// True when a step of this run failed.
@@ -626,12 +680,12 @@ fn log_segment(offset: u64) -> (BTreeMap<String, String>, Vec<String>) {
 pub fn summary() {
     let Some((_, _, offset, before)) = RUN.lock().unwrap().clone() else { return };
     let (notes, pacnew) = log_segment(offset);
-    let mut saved: Notes = std::fs::read(NOTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut saved = read_notes();
     let fresh: BTreeMap<String, String> = notes.into_iter().filter(|(p, n)| saved.scriptlets.get(p) != Some(n)).collect();
     let reboot: Vec<String> = reboot_reasons().into_iter().filter(|r| !before.contains(r)).collect();
     if !reboot.is_empty() {
         say!("• Reboot to use the changes: {}.", reboot.join("; "));
-    } else if reboot_reasons().is_empty() && !reasons(STARTED.load(Relaxed)).is_empty() {
+    } else if !SETUP_REBOOT.load(Relaxed) && reboot_reasons().is_empty() && !reasons(STARTED.load(Relaxed)).is_empty() {
         say!("• No reboot is necessary.");
     }
     // The messages of the declared packages and the install notes of the configuration show; of the other packages, only the names.
@@ -668,10 +722,7 @@ pub fn summary() {
             saved.scriptlets.extend(fresh.clone());
             saved.last = fresh;
         }
-        let tmp = format!("{NOTES}.new");
-        if let Ok(b) = serde_json::to_vec(&saved) {
-            let _ = std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, NOTES));
-        }
+        let _ = write_notes(&saved);
     }
     for f in pacnew.iter().filter(|f| std::fs::symlink_metadata(f).is_ok()) {
         match f.strip_suffix(".pacsave") {
@@ -687,7 +738,7 @@ pub fn summary() {
 /// Shows each new notice and keeps it for the audit at once, so that a
 /// handoff or a failure later in the run does not lose it.
 pub fn notices(items: &[String]) {
-    let mut saved: Notes = std::fs::read(NOTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut saved = read_notes();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let new: Vec<&String> = items.iter().filter(|i| !saved.notices.iter().any(|(_, n)| n == *i)).collect();
     if new.is_empty() {
@@ -698,16 +749,22 @@ pub fn notices(items: &[String]) {
     }
     saved.notices.retain(|(t, _)| now - t < NOTICE_AGE);
     saved.notices.extend(new.into_iter().map(|i| (now, i.clone())));
-    let tmp = format!("{NOTES}.new");
-    if let Ok(b) = serde_json::to_vec(&saved) {
-        let _ = std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, NOTES));
-    }
+    let _ = write_notes(&saved);
 }
 
 /// The items of the summary that stay true after the run, for the audit.
 pub fn audit(report: &mut Vec<String>) {
     report.extend(reboot_reasons().into_iter().map(|r| format!("Reboot necessary: {r}")));
-    let saved: Notes = std::fs::read(NOTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let saved = read_notes();
+    if let Some(deferred) = saved.setup_deferral
+        && std::fs::canonicalize(crate::generation::PROFILE).is_ok_and(|p| p == Path::new(&deferred.generation))
+    {
+        match std::fs::read_to_string(BOOT_ID) {
+            Ok(boot_id) if boot_id == deferred.boot_id => report.push(setup_waits(&deferred.steps)),
+            Ok(_) => report.push(format!("Run pacnix apply --no-upgrade to check setup after the reboot ({}).", items(&deferred.steps))),
+            Err(_) => report.push(format!("The last apply deferred setup until a reboot ({}).", items(&deferred.steps))),
+        }
+    }
     report.extend(saved.last.iter().map(|(p, n)| format!("Install note of the last change: {p}\n  {}", n.trim_end().replace('\n', "\n  "))));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     report.extend(saved.notices.iter().filter(|(t, _)| now - t < NOTICE_AGE).map(|(_, n)| n.clone()));
