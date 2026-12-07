@@ -15,10 +15,17 @@ const ACTION_LIMIT: u32 = 120;
 /// like a result of the check. The configuration is not shell text.
 const WRAPPER: &str = r#""$@" </dev/null >/dev/null 2>&1; echo "$?""#;
 
+enum Check {
+    Complete,
+    Incomplete,
+    Reboot,
+}
+
 /// Runs each eligible setup action once, then checks its result. An incomplete
 /// or failed check keeps the dependent steps pending until a later apply.
 pub fn apply(target: &Generation) -> Result<Vec<String>> {
     let mut done = BTreeSet::new();
+    let mut deferred = BTreeSet::new();
     let mut unchecked = BTreeMap::new();
     let mut show = Vec::new();
     let mut ran = Vec::new();
@@ -26,6 +33,9 @@ pub fn apply(target: &Generation) -> Result<Vec<String>> {
         report::check()?;
         let name = &note.name;
         let ready = note.after.iter().all(|p| done.contains(p));
+        if !ready && note.after.iter().all(|p| done.contains(p) || deferred.contains(p)) {
+            deferred.insert(name);
+        }
         let Some(spec) = &note.check else {
             if let Some(message) = &note.message {
                 unchecked.insert(name.clone(), (message.clone(), ready));
@@ -37,38 +47,52 @@ pub fn apply(target: &Generation) -> Result<Vec<String>> {
         }
         let check = || {
             report::step(&format!("checking setup step {name}"));
-            let status = run(&spec.user, &spec.command, "check", CHECK_LIMIT);
+            let status = run(&spec.user, &spec.command, "check", CHECK_LIMIT).and_then(|code| match code {
+                0 => Ok(Check::Complete),
+                1 => Ok(Check::Incomplete),
+                code if spec.reboot_exit_status == Some(code) => Ok(Check::Reboot),
+                code => Err(format!("the check ended with exit status {code}")),
+            });
             report::check()?;
             Ok::<_, anyhow::Error>(status)
         };
         let status = check()?;
         match (status, &note.action) {
-            (Ok(true), _) => {
+            (Ok(Check::Complete), _) => {
                 done.insert(name);
             }
-            (Ok(false), Some(action)) => {
+            (Ok(Check::Reboot), _) => {
+                deferred.insert(name);
+            }
+            (Ok(Check::Incomplete), Some(action)) => {
                 let label = format!("Setup action {name}");
                 report::progress(&label);
                 let result = run(&spec.user, action, "action", ACTION_LIMIT);
                 report::check()?;
                 let status = match result {
-                    Ok(_) => {
+                    Ok(0) => {
                         ran.push(name.clone());
                         check()?
                     }
+                    Ok(code) => Err(format!("the action ended with exit status {code}")),
                     Err(why) => Err(why),
                 };
                 match status {
-                    Ok(true) => {
+                    Ok(Check::Complete) => {
                         done.insert(name);
                     }
-                    Ok(false) => {}
+                    Ok(Check::Reboot) => {
+                        deferred.insert(name);
+                    }
+                    Ok(Check::Incomplete) => {
+                        report::failure(&label, "The check still shows that the step is incomplete.");
+                    }
                     Err(why) => {
                         report::failure(&label, &format!("{why}."));
                     }
                 }
             }
-            (Ok(false), None) => {
+            (Ok(Check::Incomplete), None) => {
                 if let Some(message) = &note.message {
                     show.push((name.clone(), message.clone()));
                 }
@@ -80,6 +104,7 @@ pub fn apply(target: &Generation) -> Result<Vec<String>> {
         }
     }
     report::check()?;
+    report::setup_deferrals(&target.path, deferred.into_iter().cloned().collect())?;
     report::install_notes(unchecked, show);
     Ok(ran)
 }
@@ -94,7 +119,7 @@ fn group(gid: libc::gid_t) -> String {
 }
 
 /// Runs a setup command as its user, with a clean environment and a time limit.
-fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<bool, String> {
+fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<i32, String> {
     let missing = || format!("the user {user} does not exist");
     let name = CString::new(user).map_err(|_| missing())?;
     let pw = unsafe { libc::getpwnam(name.as_ptr()) };
@@ -133,10 +158,8 @@ fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<bool, S
     cmd.current_dir(if Path::new(&home).is_dir() { home.as_str() } else { "/" });
     let out = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("timeout does not start: {e}"))?;
     match (String::from_utf8_lossy(&out.stdout).trim().parse::<i32>().ok(), out.status.code()) {
-        (Some(0), Some(0)) => Ok(true),
-        (Some(1), Some(0)) if kind == "check" => Ok(false),
         (Some(n @ (126 | 127)), Some(0)) => Err(format!("the command did not start (exit status {n})")),
-        (Some(n), Some(0)) => Err(format!("the {kind} ended with exit status {n}")),
+        (Some(n), Some(0)) => Ok(n),
         (_, Some(124 | 137)) => Err(format!("the {kind} did not end in {limit} s")),
         (_, Some(n)) => Err(format!("the {kind} did not start as {user} (exit status {n})")),
         (_, None) => Err(format!("the {kind} stopped with signal {}", out.status.signal().unwrap_or_default())),

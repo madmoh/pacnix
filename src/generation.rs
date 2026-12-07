@@ -44,6 +44,8 @@ pub struct InstallStep {
 pub struct NoteCheck {
     pub user: String,
     pub command: Vec<String>,
+    #[serde(rename = "rebootExitStatus")]
+    pub reboot_exit_status: Option<i32>,
 }
 
 #[derive(Deserialize, Default, Clone)]
