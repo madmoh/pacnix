@@ -395,16 +395,6 @@ pub fn planned(kinds: Vec<((&'static str, &'static str), Vec<String>)>) {
     *PLANNED.lock().unwrap() = kinds;
 }
 
-pub fn home_file(path: &str, action: usize) {
-    let verb = ["created", "changed", "deleted"][action];
-    let mut planned = PLANNED.lock().unwrap();
-    if let Some((_, files)) = planned.iter_mut().find(|(kind, _)| *kind == ("home file", verb))
-        && !files.iter().any(|file| file == path)
-    {
-        files.push(path.to_owned());
-    }
-}
-
 pub fn setup_actions(names: Vec<String>) {
     if !names.is_empty() {
         PLANNED.lock().unwrap().push((("setup action", "run"), names));

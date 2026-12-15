@@ -8,7 +8,7 @@
     };
   };
   outputs = { nixpkgs, home-manager, ... }: {
-    lib.tomlCheck = name: { "$check" = name; };
+    lib.tomlDefault = value: { "$default" = value; };
     lib.pacnixSystem = import ./lib.nix { inherit nixpkgs home-manager; };
   };
 }

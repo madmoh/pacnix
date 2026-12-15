@@ -7,7 +7,7 @@
       # Scenario scripts write scenario.nix to change the configuration of a test VM.
       host = name: pacnix.lib.pacnixSystem {
         modules = features ++ [ (if builtins.pathExists ./hosts/${name}.nix then ./hosts/${name}.nix else ./hosts/generic.nix) { networking.hostName = lib.mkDefault name; } ] ++ lib.optional (builtins.pathExists ./scenario.nix) ./scenario.nix;
-        specialArgs.tomlCheck = pacnix.lib.tomlCheck;
+        specialArgs.tomlDefault = pacnix.lib.tomlDefault;
         specialArgs.hosts = self.pacnixConfigurations;
       };
     in

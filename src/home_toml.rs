@@ -19,36 +19,6 @@ pub struct Spec {
     array_keys: BTreeMap<String, String>,
 }
 
-impl Spec {
-    fn resolve(&mut self, mut check: impl FnMut(&str) -> Result<bool>) -> Result<()> {
-        fn visit(value: &mut Json, check: &mut impl FnMut(&str) -> Result<bool>) -> Result<()> {
-            match value {
-                Json::Object(fields) if fields.contains_key("$check") => {
-                    ensure!(fields.len() == 1, "Use tomlCheck as a single value.");
-                    let name = fields["$check"].as_str().context("Give tomlCheck an install note name.")?;
-                    *value = Json::Bool(check(name)?);
-                }
-                Json::Object(fields) => {
-                    for field in fields.values_mut() {
-                        visit(field, check)?;
-                    }
-                }
-                Json::Array(items) => {
-                    for item in items {
-                        visit(item, check)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        for value in self.settings.values_mut() {
-            visit(value, &mut check)?;
-        }
-        Ok(())
-    }
-}
-
 // Only selected leaves enter the private record. TOML literals retain types
 // (including dates and non-finite floats) across a JSON round trip.
 #[derive(Default, Serialize, Deserialize, PartialEq, Clone)]
@@ -59,9 +29,24 @@ struct Tree {
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 enum Field {
+    Default(Vec<u8>),
     Leaf { original: Option<String>, applied: Option<String> },
     Table(Tree),
     Rows { key: String, created: bool, rows: BTreeMap<String, Tree> },
+}
+
+impl Field {
+    // A table becomes one value. Keep ownership only if every field is ours.
+    fn owns(&self, value: &Value) -> bool {
+        match self {
+            Self::Default(hash) => *hash == digest(&value.to_string()),
+            Self::Leaf { original: None, applied: Some(applied) } => *applied == value.to_string(),
+            Self::Table(tree) if tree.created => value.as_table().is_some_and(|table| {
+                table.len() == tree.fields.len() && table.iter().all(|(name, v)| tree.fields.get(name).is_some_and(|field| field.owns(v)))
+            }),
+            _ => false,
+        }
+    }
 }
 
 fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTreeMap<String, String>) -> Result<Tree> {
@@ -75,7 +60,22 @@ fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTre
         let prior = fields.remove(&name);
         let want = settings.get(&name);
         let mut value = table.remove(&name);
-        let field = if keys.contains_key(&name) || matches!(prior, Some(Field::Rows { .. })) {
+        let field = if let Some(Json::Object(fields)) = want
+            && let Some(default) = fields.get("$default")
+        {
+            ensure!(fields.len() == 1 && !keys.contains_key(&name), "Use tomlDefault for a single field.");
+            let initial = Value::deserialize(default)?;
+            let owned = value.as_ref().is_none_or(|v| prior.as_ref().is_some_and(|field| field.owns(v)));
+            let current = value.get_or_insert(initial);
+            owned.then(|| Field::Default(digest(&current.to_string())))
+        } else if want.is_none()
+            && let Some(field @ Field::Default(_)) = prior
+        {
+            if value.as_ref().is_some_and(|v| field.owns(v)) {
+                value = None;
+            }
+            None
+        } else if keys.contains_key(&name) || matches!(prior, Some(Field::Rows { .. })) {
             rows(&mut value, prior, want, keys.get(&name))?
         } else if want.is_some_and(Json::is_object) || matches!(prior, Some(Field::Table(_))) {
             let previous = match prior {
@@ -424,29 +424,17 @@ impl Change {
         Ok(action)
     }
 
-    pub fn path(&self) -> String {
-        self.record.target.path()
-    }
-
-    pub fn apply_checked(mut self, mut check: impl FnMut(&str, &str) -> bool) -> Result<()> {
-        let user = &self.record.target.user;
-        self.spec.as_mut().unwrap().resolve(|name| Ok(check(user, name)))?;
-        self.apply()
-    }
-
     pub fn apply(&self) -> Result<()> {
-        let path = self.path();
+        let path = self.record.target.path();
         crate::isolated(&format!("update TOML settings in {path}"), || {
-            if let Some(i) = self.reconcile(true)? {
-                crate::report::home_file(&path, i);
-            }
+            self.reconcile(true)?;
             Ok(())
         })?;
         Ok(())
     }
 }
 
-pub fn plan(g: &Generation, lines: &mut [Lines; 3], checked: &mut Vec<Change>) -> Result<Vec<Change>> {
+pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
     let mut changes = BTreeMap::new();
     match fs::read_dir(Path::new(STATE).join("toml")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -502,27 +490,8 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3], checked: &mut Vec<Change>) -
             change.spec = Some(spec.clone());
         }
     }
-    let checks: BTreeMap<_, _> = g.m.install_steps.iter().filter_map(|n| Some((n.name.as_str(), &n.check.as_ref()?.user))).collect();
-    let mut immediate = Vec::new();
-    for (path, mut change) in changes {
-        let mut dynamic = false;
-        let original = change.spec.clone();
-        if let Some(spec) = &mut change.spec {
-            spec.resolve(|name| {
-                let user = checks.get(name)
-                    .with_context(|| format!("Give tomlCheck in {path} an install note with a check. Check {name}."))?;
-                ensure!(**user == change.record.target.user, "The check for {name} must run as the owner of {path}.");
-                dynamic = true;
-                Ok(false)
-            })?;
-        }
-        let action = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))?;
-        if dynamic {
-            change.spec = original;
-            checked.push(change);
-            continue;
-        }
-        if let Some(i) = action {
+    for (path, change) in &changes {
+        if let Some(i) = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))? {
             let verb = ["Creating", "Changing", "Deleting"][i];
             let note = match (i, &change.spec) {
                 (1, Some(_)) => " (pacnix keeps the original settings)",
@@ -531,7 +500,6 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3], checked: &mut Vec<Change>) -
             };
             lines[i].push((path.clone(), format!("{verb} TOML file {path}{note}")));
         }
-        immediate.push(change);
     }
-    Ok(immediate)
+    Ok(changes.into_values().collect())
 }

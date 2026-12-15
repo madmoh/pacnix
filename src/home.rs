@@ -8,7 +8,6 @@ const BACKUP: &str = "pacnix-hm-backup";
 
 #[derive(Default)]
 pub struct Plan {
-    pub checked: Vec<crate::home_toml::Change>,
     toml: Vec<crate::home_toml::Change>,
     activate: Vec<(String, String)>,
     /// Home files in the way of the home configuration: true when the original is kept already.
@@ -115,7 +114,7 @@ pub fn plan(g: &Generation) -> Result<Plan> {
         }
         plan.activate.push((user.clone(), out));
     }
-    plan.toml = crate::home_toml::plan(g, &mut plan.lines, &mut plan.checked)?;
+    plan.toml = crate::home_toml::plan(g, &mut plan.lines)?;
     Ok(plan)
 }
 

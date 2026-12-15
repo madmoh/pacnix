@@ -23,8 +23,8 @@ enum Check {
 
 /// Runs each eligible setup action once, then checks its result. An incomplete
 /// or failed check keeps the dependent steps pending until a later apply.
-pub fn apply(target: &Generation, checked: Vec<crate::home_toml::Change>) -> Result<()> {
-    let mut done = BTreeSet::<&str>::new();
+pub fn apply(target: &Generation) -> Result<Vec<String>> {
+    let mut done = BTreeSet::new();
     let mut deferred = BTreeSet::new();
     let mut unchecked = BTreeMap::new();
     let mut show = Vec::new();
@@ -32,8 +32,8 @@ pub fn apply(target: &Generation, checked: Vec<crate::home_toml::Change>) -> Res
     for note in &target.m.install_steps {
         report::check()?;
         let name = &note.name;
-        let ready = note.after.iter().all(|p| done.contains(p.as_str()));
-        if !ready && note.after.iter().all(|p| done.contains(p.as_str()) || deferred.contains(p)) {
+        let ready = note.after.iter().all(|p| done.contains(p));
+        if !ready && note.after.iter().all(|p| done.contains(p) || deferred.contains(p)) {
             deferred.insert(name);
         }
         let Some(spec) = &note.check else {
@@ -106,19 +106,7 @@ pub fn apply(target: &Generation, checked: Vec<crate::home_toml::Change>) -> Res
     report::check()?;
     report::setup_deferrals(&target.path, deferred.into_iter().cloned().collect())?;
     report::install_notes(unchecked, show);
-    report::setup_actions(ran);
-    let mut sessions = BTreeMap::new();
-    for change in checked {
-        change.apply_checked(|user, name| {
-            done.contains(name) && *sessions.entry(user.to_owned()).or_insert_with(|| session(user))
-        })?;
-    }
-    Ok(())
-}
-
-fn session(user: &str) -> bool {
-    let command = ["/usr/bin/busctl", "--user", "--no-pager", "list"].map(String::from);
-    matches!(run(user, &command, "check", CHECK_LIMIT), Ok(0))
+    Ok(ran)
 }
 
 /// The name of a group, or its number when it has no name.

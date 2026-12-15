@@ -3,80 +3,84 @@ size=(2 2048 1)
 source "$(dirname "$0")/../lib.sh"
 fresh "$h" "$cache/base-20261101.620452.qcow2"
 
-step "resolve user checks after setup on the first apply"
-on "$h" 'sudo useradd -m offline && test ! -S /run/user/$(id -u offline)/bus && test -S /run/user/$(id -u)/bus'
-conditional='{ tomlCheck, ... }: {
-  installNotes = {
-    ready = {
-      check = { user = "arch"; command = [ "/usr/bin/test" "-e" "ready" ]; };
-      action = [ "/usr/bin/touch" "ready" ];
-    };
-    present = {
-      message = "Add the account.";
-      check = { user = "arch"; command = [ "/usr/bin/test" "-e" "present" ]; };
-    };
-    error = {
-      message = "Check the account.";
-      check = { user = "arch"; command = [ "/usr/bin/test" "x" "-eq" "y" ]; };
-    };
-    offline = {
-      message = "Start a session.";
-      check = { user = "offline"; command = [ "/usr/bin/true" ]; };
-    };
+step "convert managed fields to defaults"
+on "$h" 'cat >defaults.toml' <<'TOML'
+[[accounts]]
+id = "existing"
+enabled = true
+[accounts.oauth_settings]
+client = "original"
+TOML
+scenario "$h" '{
+  home.toml.arch."defaults.toml" = {
+    arrayKeys.accounts = "id";
+    settings.accounts = map (id: {
+      inherit id;
+      enabled = false;
+      oauth_settings.client = "managed";
+    }) [ "existing" "created" "missing" ];
   };
-  home.toml.offline."offline.toml".settings.enabled = tomlCheck "offline";
-  home.toml.arch."checks.toml" = {
+}'
+apply "$h" --no-upgrade
+on "$h" 'cat >defaults.toml' <<'TOML'
+[[accounts]]
+id = "existing"
+enabled = false
+[accounts.oauth_settings]
+client = "local"
+token = "private-data"
+[[accounts]]
+id = "created"
+enabled = false
+[accounts.oauth_settings]
+client = "managed"
+[[accounts]]
+id = "missing"
+TOML
+defaults='{ tomlDefault, ... }: {
+  home.toml.arch."defaults.toml" = {
     arrayKeys.accounts = "id";
     settings = {
-      ready = tomlCheck "ready";
-      accounts = [
-        { id = "one"; enabled = tomlCheck "present"; }
-        { id = "two"; enabled = tomlCheck "ready"; }
-        { id = "three"; enabled = tomlCheck "error"; }
-      ];
+      active = tomlDefault false;
+      accounts = map (id: {
+        inherit id;
+        enabled = tomlDefault true;
+        oauth_settings = tomlDefault { client = "initial"; scope = "read"; };
+      }) [ "existing" "created" "missing" "fresh" ];
     };
   };
 }'
-on "$h" 'printf "[[accounts]]\nid = \"one\"\nenabled = true\nextra = 42\n" >checks.toml'
-scenario "$h" "$conditional"
-out=$(plan "$h")
-has "$out" "After setup, pacnix checks /home/arch/checks.toml" || fail "missing conditional plan"
-check "$h" 'test ! -e ready && grep -q "enabled = true" checks.toml' "plan ran setup or changed the file"
+scenario "$h" "$defaults"
 apply "$h" --no-upgrade
-verify_checks() {
-	on "$h" "python - $1" <<'PY'
-import pathlib, sys, tomllib
-data = tomllib.loads(pathlib.Path("checks.toml").read_text())
-assert data == dict(ready=True, accounts=[
-    dict(id="one", enabled=sys.argv[1] == "true", extra=42),
-    dict(id="two", enabled=True),
-    dict(id="three", enabled=False),
+on "$h" 'python -' <<'PY'
+import pathlib, tomllib
+data = tomllib.loads(pathlib.Path("defaults.toml").read_text())
+assert data == dict(active=False, accounts=[
+    dict(id="existing", enabled=False, oauth_settings=dict(client="local", token="private-data")),
+    dict(id="created", enabled=False, oauth_settings=dict(client="managed")),
+    *(dict(id=i, enabled=True, oauth_settings=dict(client="initial", scope="read")) for i in ("missing", "fresh")),
 ]), data
 PY
-}
-verify_checks false
-check "$h" 'sudo grep -qx "enabled = false" /home/offline/offline.toml' "enabled without a user bus"
-step "refresh checks on the same generation"
-generation=$(on "$h" "readlink -f /nix/var/nix/profiles/pacnix")
-on "$h" 'touch present'
-plan "$h"
-verify_checks false
+refute "$h" 'sudo grep -rE "private-data|original|local" /var/lib/pacnix/toml' "saved local settings or kept old originals"
+step "keep edits and initialize missing values on reapply"
+on "$h" 'sed -i -e "/^active =/d" -e "0,/enabled = true/s//enabled = false/" -e "0,/initial/s//edited/" defaults.toml'
+scenario "$h" "${defaults/initial/revised}"
 apply "$h" --no-upgrade
-verify_checks true
-stamp=$(on "$h" "stat -c '%i %y' checks.toml")
+check "$h" 'grep -qx "active = false" defaults.toml && grep -q initial defaults.toml' "lost a default"
+stamp=$(on "$h" "stat -c '%i %y' defaults.toml")
+empty_plan "$h"
 apply "$h" --no-upgrade
-[[ $stamp == "$(on "$h" "stat -c '%i %y' checks.toml")" ]] || fail "rewrote unchanged check results"
-on "$h" 'rm present'
-apply "$h" --no-upgrade
-verify_checks false
-[[ $generation == "$(on "$h" "readlink -f /nix/var/nix/profiles/pacnix")" ]] || fail "checks changed the generation"
-scenario "$h" "${conditional/tomlCheck \"present\"/tomlCheck \"offline\"}"
-if plan "$h"; then fail "accepted a check for another user"; fi
-scenario "$h" "${conditional/tomlCheck \"present\"/tomlCheck \"unknown\"}"
-if plan "$h"; then fail "accepted an unknown check"; fi
+[[ $stamp == "$(on "$h" "stat -c '%i %y' defaults.toml")" ]] || fail "rewrote defaults"
 scenario "$h" ''
 apply "$h" --no-upgrade
-check "$h" 'grep -q "enabled = true" checks.toml && grep -q "extra = 42" checks.toml' "lost original settings"
+on "$h" 'python -' <<'PY'
+import pathlib, tomllib
+data = tomllib.loads(pathlib.Path("defaults.toml").read_text())
+assert data == dict(accounts=[
+    dict(id="existing", enabled=False, oauth_settings=dict(client="local", token="private-data")),
+    dict(id="missing", enabled=False, oauth_settings=dict(client="edited", scope="read")),
+]), data
+PY
 
 step "adopt selected fields and append rows"
 file=.config/demo/profiles.toml
