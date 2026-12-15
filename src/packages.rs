@@ -45,6 +45,7 @@ pub struct Plan {
     local: Vec<String>,
     drop: Vec<String>,
     install: Vec<String>,
+    early: BTreeSet<String>,
     aur_updates: BTreeMap<String, String>,
     archive: Vec<String>,
     explicit: Vec<String>,
@@ -77,14 +78,31 @@ impl Plan {
         }).collect()
     }
 
-    /// The packages that did not build and the targets that need one of them,
-    /// also through other targets.
+    // Include indirect dependencies, even if only the top-level package
+    // is an explicit target. The plan has already resolved chosen providers.
+    fn dependents(&self, mut unavailable: BTreeSet<String>) -> BTreeSet<String> {
+        loop {
+            let before = unavailable.len();
+            for (name, deps) in &self.depends {
+                if deps.iter().any(|d| unavailable.contains(d)) {
+                    unavailable.insert(name.clone());
+                }
+            }
+            if unavailable.len() == before {
+                return unavailable;
+            }
+        }
+    }
+
     fn skipped(&self, failed: BTreeSet<String>) -> BTreeSet<String> {
-        let mut skip = failed;
-        let needs = |t: &str, skip: &BTreeSet<String>| self.depends.get(t).and_then(|d| d.iter().find(|d| skip.contains(*d))).cloned();
-        while let Some((t, d)) = self.targets(&skip).into_iter().find_map(|t| needs(t, &skip).map(|d| (t.to_string(), d))) {
-            report::failure(&format!("install package {t}"), &format!("it needs {d}, which did not build."));
-            skip.insert(t);
+        if failed.is_empty() {
+            return failed;
+        }
+        let skip = self.dependents(failed.clone());
+        for t in self.targets(&failed).into_iter().filter(|t| skip.contains(*t)) {
+            if let Some(d) = self.depends[t].iter().find(|d| skip.contains(*d)) {
+                report::failure(&format!("install package {t}"), &format!("it needs {d}, which is unavailable."));
+            }
         }
         skip
     }
@@ -300,25 +318,38 @@ fn write_confs(g: &Generation) -> Result<()> {
     // The declared pacman.conf applies from the start, also in the chroot of an
     // installation, where /etc/pacman.conf is still the file of the package.
     let declared = g.m.files.get("/etc/pacman.conf").filter(|f| f.target.is_none()).map_or("/etc/pacman.conf", |f| f.source.as_str());
-    // STAGING comes first, then the cache directories of the system, which
-    // include the default when the configuration names none.
-    let mut options = std::iter::once(STAGING.to_string()).chain(output(cmd("pacman-conf", &["--config", declared, "CacheDir"]))?.lines().map(String::from)).map(|d| format!("CacheDir = {d}\n")).collect::<String>();
+    std::fs::create_dir_all("/run/pacnix")?;
+    let key = |l: &str| l.split('=').next().unwrap_or("").trim().to_string();
+    // Resolve declared includes before pacman and devtools read the configuration.
+    // The chroot cannot follow paths into the Nix store.
+    let mut config = String::new();
+    for line in std::fs::read_to_string(declared)?.lines() {
+        if let Some((option, path)) = line.split('#').next().unwrap_or("").split_once('=')
+            && option.trim() == "Include"
+            && let Some(file) = g.m.files.get(path.trim()).filter(|f| f.target.is_none())
+        {
+            config.push_str(&std::fs::read_to_string(&file.source)?);
+        } else {
+            config.push_str(line);
+        }
+        config.push('\n');
+    }
+    std::fs::write(CONF, &config)?;
+    // Prefer staging for writes, retaining the configured caches for reads.
+    let mut options = std::iter::once(STAGING.to_string()).chain(output(cmd("pacman-conf", &["--config", CONF, "CacheDir"]))?.lines().map(String::from)).map(|d| format!("CacheDir = {d}\n")).collect::<String>();
     let serial = SERIAL.load(std::sync::atomic::Ordering::Relaxed);
     if serial {
         options.push_str("ParallelDownloads = 1\n");
     }
-    let key = |l: &str| l.split('=').next().unwrap_or("").trim().to_string();
-    let system: String = std::fs::read_to_string(declared)?
-        .lines()
+    let system: String = config.lines()
         .filter(|l| key(l) != "CacheDir" && !(serial && key(l) == "ParallelDownloads"))
         .map(|l| if l.trim() == "[options]" { format!("{l}\n{options}") } else { format!("{l}\n") })
         .collect();
     // pacman warns about a repository without a synced database. The plan reads
     // the database of pacnix-local from the repository, thus the section of
     // pacnix-local goes into the system configuration after its first sync.
-    let db = output(cmd("pacman-conf", &["--config", declared, "DBPath"]))?;
+    let db = output(cmd("pacman-conf", &["--config", CONF, "DBPath"]))?;
     let synced = Path::new(db.trim()).join("sync/pacnix-local.db").exists();
-    std::fs::create_dir_all("/run/pacnix")?;
     std::fs::write(CONF, format!("{system}{}", if synced { section.as_str() } else { "" }))?;
     std::fs::write(LOCAL_CONF, format!("[options]\nArchitecture = auto\n{section}"))?;
     Ok(())
@@ -340,7 +371,15 @@ fn aur_table(names: &[String]) -> Result<Vec<(String, String, String)>> {
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let text = output_any(cmd("aur", &["depends", "-t"]).args(names))?;
+    // aur depends exits 1 if every target is absent. Only a successful
+    // query can distinguish a missing package from a failed lookup.
+    let info: serde_json::Value = serde_json::from_str(&output(cmd("aur", &["query", "-t", "info"]).args(names))?)?;
+    let results = info["results"].as_array().context("invalid AUR response")?;
+    if results.is_empty() {
+        return Ok(vec![]);
+    }
+    let found = results.iter().map(|r| r["Name"].as_str().context("missing AUR package name")).collect::<Result<Vec<_>>>()?;
+    let text = output(cmd("aur", &["depends", "-t"]).args(found))?;
     Ok(text
         .lines()
         .filter_map(|l| {
@@ -621,8 +660,36 @@ pub fn plan(_ctx: &Ctx, g: &Generation, old: &Generation) -> Result<Plan> {
     plan.install.extend(chosen.iter().cloned());
     plan.deps.extend(chosen);
     plan.unknown.extend(wrong_providers(g, &repo, &sync)?);
+    let conflicts = universe.values().filter(|i| i.conflicts.iter().any(|c| inst.contains_key(dep_name(c)) || providers.contains_key(dep_name(c))))
+        .map(|i| i.name.clone()).collect::<Vec<_>>();
     plan.depends = universe.into_iter().map(|(n, i)| (n, i.depends.iter().map(|d| dep_name(d).to_string()).collect())).collect();
     plan.depends.extend(local_needs);
+    for dep in plan.depends.values_mut().flatten() {
+        if let Some(provider) = p.providers.get(dep) {
+            *dep = provider.clone();
+        }
+    }
+    // A replacement waits for the old units to stop. A package that uses a
+    // local provider waits for the build, so pacman cannot pick a default.
+    if !plan.local.is_empty() || !plan.build.is_empty() {
+        let mut late: BTreeSet<String> = plan.install.iter().filter(|n| !sync.contains(*n)).cloned()
+            .chain(local_names).chain(built_aur).chain(conflicts).collect();
+        late.extend(plan.aur_updates.keys().cloned());
+        late.extend(p.versions.keys().cloned());
+        let provided: Vec<_> = repo.iter().filter(|i| late.contains(&i.name))
+            .flat_map(|i| i.provides.iter().map(|v| dep_name(v).to_string())).collect();
+        late.extend(provided);
+        let late = plan.dependents(late);
+        if plan.deps.iter().all(|n| !inst.contains_key(n)) {
+            plan.early = plan.install.iter().filter(|n| !late.contains(*n) && plan.depends.contains_key(*n)).cloned().collect();
+        }
+        if needs_btrfs()? {
+            if !plan.install.iter().any(|n| n == "btrfs-progs") || late.contains("btrfs-progs") {
+                bail!("The build chroot is on Btrfs. Declare btrfs-progs in packages.repo so devtools can create the chroot.");
+            }
+            plan.early.insert("btrfs-progs".into());
+        }
+    }
     // Only the packages that become dependencies and their dependencies can leave.
     let mut reach: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<String> = plan.deps.clone();
@@ -651,7 +718,7 @@ fn pin(g: &Generation, plan: &mut Plan, inst: &HashMap<String, Info>, sync: &BTr
         } else if let Some(i) = repo.iter().find(|i| &i.name == name) {
             Some(i.version.clone())
         } else if is_builder(g) {
-            let info: serde_json::Value = serde_json::from_str(&output_any(cmd("aur", &["query", "-t", "info", name]))?).unwrap_or_default();
+            let info: serde_json::Value = serde_json::from_str(&output(cmd("aur", &["query", "-t", "info", name]))?)?;
             info["results"][0]["Version"].as_str().map(String::from)
         } else {
             None
@@ -697,7 +764,7 @@ fn wrong_providers(g: &Generation, repo: &[Info], sync: &BTreeSet<String>) -> Re
     }
     let from_aur: Vec<&String> = chosen.values().filter(|v| !provides.contains_key(*v) && !local_dirs(g).contains_key(*v)).collect();
     if !from_aur.is_empty() && is_builder(g) {
-        let info: serde_json::Value = serde_json::from_str(&output_any(cmd("aur", &["query", "-t", "info"]).args(&from_aur))?).unwrap_or_default();
+        let info: serde_json::Value = serde_json::from_str(&output(cmd("aur", &["query", "-t", "info"]).args(&from_aur))?)?;
         for r in info["results"].as_array().into_iter().flatten() {
             let list = r["Provides"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from));
             provides.insert(r["Name"].as_str().unwrap_or_default().to_string(), list.collect());
@@ -737,12 +804,19 @@ pub fn newer() -> Result<Vec<String>> {
 /// Set when the sync databases were refreshed in this run.
 static REFRESHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Refreshes the sync databases one time in a run, also over the retries. The
-/// refresh changes no package.
+/// A stale package download requires a new full upgrade, including database refresh.
+pub fn refresh_after_miss() {
+    REFRESHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    FORCE_REFRESH.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static FORCE_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn refresh() -> Result<()> {
     if !REFRESHED.load(std::sync::atomic::Ordering::Relaxed) {
         let _stage = report::stage("Refreshing package databases");
-        run_cmd(pacman(&["-Sy", "--config", CONF]))?;
+        let sync = if FORCE_REFRESH.load(std::sync::atomic::Ordering::Relaxed) { "-Syy" } else { "-Sy" };
+        run_cmd(pacman(&[sync, "--config", CONF]))?;
         REFRESHED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
@@ -783,12 +857,20 @@ pub fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
 /// as it is.
 pub static SERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[derive(Debug)]
+pub struct DownloadMiss;
+impl std::fmt::Display for DownloadMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("package download failed")
+    }
+}
+
 /// Downloads packages into the pacman cache before the transaction, with
 /// pacman -Sw and the arguments: the names or -u for the upgrade. pacman -Sw
 /// keeps the complete files, thus a new attempt continues. Without a
 /// terminal, pacman shows no progress, thus pacnix shows the packages and
 /// MiB in the cache every 30 s, from the sizes that pacman -Sp gives.
-fn download(args: &[&str]) -> Result<()> {
+fn download(g: &Generation, args: &[&str]) -> Result<()> {
     std::fs::create_dir_all(STAGING)?;
     let list = output(pacman(&["-Sp", "--print-format", "%s %l", "--config", CONF]).args(args))?;
     let files: Vec<(String, u64)> = list
@@ -808,9 +890,22 @@ fn download(args: &[&str]) -> Result<()> {
         false => format!("{label}: {:.1} MiB", size / 1048576.0),
     });
     report::download(&label, STAGING, Some(files));
-    let result = run_cmd(pacman(&["-Sw", "--noconfirm", "--ask=4", "--config", CONF]).args(args));
+    let mut c = pacman(&["-Sw", "--noconfirm", "--ask=4", "--config", CONF]);
+    c.args(args);
+    let result = forward(&mut c, 40, true, |_| false);
     report::download("", "", None);
-    result
+    let (status, lines) = result?;
+    if !status.success() {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() == Some(libc::SIGSEGV) && !SERIAL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            report::progress("Pacman crashed during download. Retrying once with one download at a time.");
+            recover_lock()?;
+            write_confs(g)?;
+            return download(g, args);
+        }
+        return Err(failed(&c, status, &lines).context(DownloadMiss));
+    }
+    Ok(())
 }
 
 /// A command of the builder user in the sandbox, which can write only to the
@@ -837,7 +932,11 @@ for d in $rw; do mount -o remount,bind,rw=recursive "$d"; done
 for d in /home /root /tmp /var/tmp /dev/shm; do mount -t tmpfs -o mode=1777 tmpfs "$d"; done
 if [ -n "$user" ]; then exec setpriv --reuid="$user" --regid="$user" --clear-groups --no-new-privs -- "$@"; fi
 exec "$@""#;
-    let mut s = cmd("unshare", &["--mount", "--propagation", "private", "--", "sh", "-c", SCRIPT, "sh", user.unwrap_or("")]);
+    let mut s = cmd("unshare", &["--mount", "--propagation", "private"]);
+    if user.is_some() && c.get_program() == "makepkg" {
+        s.args(["--pid", "--fork", "--kill-child", "--mount-proc"]);
+    }
+    s.args(["--", "sh", "-c", SCRIPT, "sh", user.unwrap_or("")]);
     s.args(writable).arg("--").arg(c.get_program()).args(c.get_args());
     if let Some(d) = c.get_current_dir() {
         s.current_dir(d);
@@ -957,6 +1056,15 @@ fn chroot(args: &[&str]) -> Command {
     c
 }
 
+/// devtools calls btrfs on the filesystem that contains its clean chroot.
+fn needs_btrfs() -> Result<bool> {
+    if Path::new("/usr/bin/btrfs").exists() {
+        return Ok(false);
+    }
+    let parent = Path::new(CHROOTS).ancestors().find(|p| p.exists()).context("build chroot parent")?;
+    Ok(output(cmd("stat", &["-f", "-c", "%T"]).arg(parent))?.trim() == "btrfs")
+}
+
 /// Creates the clean chroot, or updates it and its copy of the makepkg
 /// configuration. mkarchroot writes .arch-chroot at the end, thus a chroot
 /// without it is the remainder of a failed attempt.
@@ -1026,6 +1134,7 @@ fn remove_copies() -> Result<()> {
 pub struct Builds {
     pub queue: Vec<(String, bool)>,
     records: BTreeMap<String, trust::Record>,
+    unverified: BTreeSet<String>,
     pub asks: Vec<String>,
 }
 
@@ -1034,7 +1143,7 @@ impl Builds {
     fn of(queue: Vec<(String, bool)>, extra: &[&str]) -> Result<Builds> {
         let names: Vec<String> = queue.iter().filter(|q| !q.1).map(|q| base(&q.0)).chain(extra.iter().map(|e| e.to_string())).collect();
         let (asks, records) = trust::changes(&names)?;
-        Ok(Builds { queue, records, asks })
+        Ok(Builds { queue, records, asks, unverified: BTreeSet::new() })
     }
 }
 
@@ -1162,24 +1271,26 @@ fn curl_received(line: &str) -> Option<String> {
 }
 
 /// Reports makepkg's phases without forwarding the output of the recipe.
-fn build_package(mut c: Command, kind: &str, name: &str) -> Result<()> {
+fn build_package(mut c: Command, kind: &str, name: &str, foreground: bool) -> Result<()> {
+    let mut last = std::time::Instant::now();
     let (mut source, mut size, mut curl, mut packaging) = (None, None, false, false);
-    let (status, lines) = forward(&mut c, 20, true, |line| {
+    let (status, lines) = crate::forward_lines(&mut c, 20, true, foreground, |line| {
         let line = line.trim_start();
         if line.starts_with("==>") || line.starts_with("->") {
-            if let (Some(file), Some(bytes)) = (source.take(), size.take()) {
-                if !line.starts_with("==> ERROR:") {
-                    report::progress(&format!("Downloaded source {file} ({bytes})."));
-                }
+            if let (Some(file), Some(bytes)) = (source.take(), size.take())
+                && !line.starts_with("==> ERROR:")
+            {
+                say!("• Downloaded source {file} ({bytes}).");
             }
             curl = false;
         }
         if let Some(file) = line.strip_prefix("-> Downloading ").and_then(|l| l.strip_suffix("...")) {
-            report::progress(&format!("Downloading source {file} for {name}."));
+            say!("• Downloading source {file} for {name}.");
             source = Some(file.to_string());
+            last = std::time::Instant::now();
         } else if line.starts_with("-> Cloning ") || (line.starts_with("-> Updating ") && line.ends_with(" repo...")) {
-            report::progress(&format!("Fetching a source repository for {name}."));
-        } else if line.starts_with("==> Validating source") {
+            say!("• Fetching a source repository for {name}.");
+        } else if foreground && line.starts_with("==> Validating source") {
             report::step(&format!("Verifying sources for {name}."));
         } else if line == "==> Extracting sources..." {
             report::step(&format!("Extracting sources for {name}."));
@@ -1191,6 +1302,10 @@ fn build_package(mut c: Command, kind: &str, name: &str) -> Result<()> {
         } else if source.is_some() {
             curl |= line.starts_with("% Total    % Received % Xferd");
             if curl && let Some(bytes) = curl_received(line) {
+                if last.elapsed().as_secs() >= 30 {
+                    say!("• Downloading sources for {name}. Received {bytes} of this file.");
+                    last = std::time::Instant::now();
+                }
                 size = Some(bytes);
             }
         }
@@ -1198,6 +1313,79 @@ fn build_package(mut c: Command, kind: &str, name: &str) -> Result<()> {
     })?;
     if !status.success() {
         return Err(failed(&c, status, &lines));
+    }
+    Ok(())
+}
+
+/// Verify remote sources in separate sandboxes. Only the parent updates
+/// retry records. All workers exit before makechrootpkg cleans up the builder.
+fn prefetch(g: &Generation, builds: &mut Builds, targets: &[&str]) -> Result<()> {
+    let built: HashMap<_, _> = repo_db(g)?.into_iter().map(|i| (i.name, i.version)).collect();
+    let mut jobs = Vec::new();
+    let mut cache = build_cache();
+    for (dir, local) in &builds.queue {
+        let (names, version, _, _) = srcinfo_file(dir);
+        if !local && names.iter().all(|n| built.get(n) == Some(&version)) {
+            continue;
+        }
+        let info = std::fs::read_to_string(Path::new(dir).join(".SRCINFO"))?;
+        if !info.lines().any(|l| l.trim_start().starts_with("source") && l.contains("://")) {
+            continue;
+        }
+        let name = base(dir);
+        let sources = if *local { format!("{BUILD}/sources/{name}") } else { dir.clone() };
+        cache.insert(name.clone());
+        jobs.push((dir, *local, name, sources));
+    }
+    if jobs.is_empty() || (jobs.len() == 1 && targets.is_empty()) {
+        return download_targets(g, targets);
+    }
+    save_build_cache(&cache)?;
+    for (_, local, _, sources) in &jobs {
+        if *local {
+            run_cmd(as_builder(&["mkdir", "-p", sources]))?;
+        }
+    }
+    let serial = SERIAL.load(std::sync::atomic::Ordering::Relaxed);
+    let workers = if serial { 1 } else { 4.min(jobs.len()) };
+    report::progress(&format!("Verifying sources for {} with {}.", count(jobs.len(), "package"), count(workers, "worker")));
+    let pending = std::sync::Mutex::new(jobs.iter());
+    let (send, results) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..workers {
+            let send = send.clone();
+            let pending = &pending;
+            scope.spawn(move || {
+                loop {
+                    let Some((dir, local, name, sources)) = pending.lock().unwrap().next() else { break };
+                    let kind = if *local { "local" } else { "AUR" };
+                    // The read-only home cannot update a keyring. makechrootpkg
+                    // verifies signatures and checksums in full before the build.
+                    let mut c = cmd("makepkg", &["--verifysource", "--skippgpcheck", "--noconfirm"]);
+                    c.current_dir(dir).env("HOME", BUILD).env("LC_ALL", "C").env("SRCDEST", sources);
+                    let writable = if *local { vec![dir.as_str(), sources.as_str()] } else { vec![dir.as_str()] };
+                    let result = build_package(sandboxed(c, Some("pacnix"), &writable), kind, name, false);
+                    if send.send((kind, name, result)).is_err() || report::interrupted() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let download = if serial { Ok(()) } else { download_targets(g, targets) };
+        for (kind, name, result) in results {
+            if !isolated(&format!("build {kind} package {name}"), || result)? {
+                builds.unverified.insert(name.clone());
+                FAILED_BASES.lock().unwrap().insert(name.clone());
+            }
+        }
+        if serial { download_targets(g, targets) } else { download }
+    })
+}
+
+fn download_targets(g: &Generation, targets: &[&str]) -> Result<()> {
+    if !targets.is_empty() {
+        download(g, targets)?;
     }
     Ok(())
 }
@@ -1222,6 +1410,10 @@ fn build_dirs(g: &Generation, mut builds: Builds) -> Result<BTreeSet<String>> {
         let kind = if *local { "local" } else { "AUR" };
         let step = format!("build {kind} package {name}");
         let (names, version, deps, _) = srcinfo_file(dir);
+        if builds.unverified.contains(&name) {
+            failed.extend(names);
+            continue;
+        }
         if let Some(d) = deps.iter().find(|d| failed.contains(*d)) {
             report::failure(&step, &format!("it needs {d}, which did not build."));
             failed.extend(names);
@@ -1249,11 +1441,13 @@ fn build_dirs(g: &Generation, mut builds: Builds) -> Result<BTreeSet<String>> {
             if *local {
                 run_cmd(as_builder(&["mkdir", "-p", &sources]))?;
                 c.env("SRCDEST", &sources);
+            } else {
+                c.env("SRCDEST", dir);
             }
             // makechrootpkg downloads the sources on the host as the builder user, and
             // systemd-nspawn locks the chroot in /run.
             let writable = [BUILD, REPO, "/var/lib/aurbuild", STAGING, "/run"];
-            let ok = isolated(&step, || build_package(sandboxed(c, None, &writable), kind, &name));
+            let ok = isolated(&step, || build_package(sandboxed(c, None, &writable), kind, &name, true));
             // No process of the builder user stays to change the packages.
             let _ = cmd("pkill", &["-KILL", "-u", "pacnix"]).status();
             if !ok? {
@@ -1430,12 +1624,58 @@ fn transaction(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn record_install(plan: &Plan) -> Result<()> {
+    // The record has the packages of this apply before the transaction, so that an interruption does not lose them.
+    let mut list: BTreeSet<&String> = plan.made.iter().chain(&plan.install).chain(&plan.explicit).collect();
+    list.retain(|n| !plan.deps.contains(*n) || plan.made.contains(*n));
+    std::fs::write(MADE, serde_json::to_vec(&list)?)?;
+    Ok(())
+}
+
+fn install(plan: &Plan, targets: &[&str]) -> Result<()> {
+    if !targets.is_empty() {
+        let mut label = count(targets.len(), "package");
+        if targets.len() <= 3 {
+            label.push_str(&format!(": {}", report::items(targets)));
+        }
+        report::progress(&format!("Installing {label}"));
+        let mut args = vec!["-S", "--needed", "--noconfirm", "--ask=4", "--config", CONF];
+        let packages = plan.install_targets(targets);
+        args.extend(packages.iter().map(String::as_str));
+        transaction(&args)?;
+        // A later build may fail. Record provider reasons before it starts.
+        let providers: Vec<_> = plan.deps.iter().filter(|n| targets.contains(&n.as_str())).collect();
+        if !providers.is_empty() {
+            run_cmd(pacman(&["-D", "--asdeps"]).args(providers))?;
+        }
+    }
+    Ok(())
+}
+
+fn install_early(g: &Generation, plan: &mut Plan, builds: &mut Builds) -> Result<()> {
+    // New packages have no repository entry yet. Their .SRCINFO names
+    // virtual dependencies that must wait for the local transaction too.
+    let provides = builds.queue.iter().flat_map(|(dir, _)| srcinfo_file(dir).3).collect();
+    let late = plan.dependents(provides);
+    plan.early.retain(|n| !late.contains(n));
+    let targets: Vec<_> = plan.early.iter().map(String::as_str).collect();
+    prefetch(g, builds, &targets)?;
+    if plan.early.is_empty() {
+        return Ok(());
+    }
+    record_install(plan)?;
+    install(plan, &targets)?;
+    plan.made.extend(plan.early.iter().filter(|n| !plan.deps.contains(*n)).cloned());
+    plan.install.retain(|n| !plan.early.contains(n));
+    Ok(())
+}
+
 /// Builds packages and downloads the packages to install, before units stop,
 /// so that a change of the network service still downloads, and the
 /// transaction then installs from the cache. Without packages to install,
 /// nothing downloads. Returns the packages that the transaction skips: the
 /// packages that did not build and the packages that need them.
-pub fn prepare(g: &Generation, plan: &mut Plan, builds: Builds) -> Result<BTreeSet<String>> {
+pub fn prepare(g: &Generation, plan: &mut Plan, mut builds: Builds) -> Result<BTreeSet<String>> {
     let mut failed = BTreeSet::new();
     write_confs(g)?;
     trust_server(g)?;
@@ -1446,6 +1686,7 @@ pub fn prepare(g: &Generation, plan: &mut Plan, builds: Builds) -> Result<BTreeS
         // pacnix database also on a new host.
         sync_pacnix_db(g)?;
         if !builds.queue.is_empty() {
+            install_early(g, plan, &mut builds)?;
             ensure_chroot()?;
         }
         failed = build(g, plan, builds)?;
@@ -1468,7 +1709,7 @@ pub fn prepare(g: &Generation, plan: &mut Plan, builds: Builds) -> Result<BTreeS
     let targets = plan.targets(&skip);
     if !targets.is_empty() {
         let targets = plan.install_targets(&targets);
-        download(&targets.iter().map(String::as_str).collect::<Vec<_>>())?;
+        download(g, &targets.iter().map(String::as_str).collect::<Vec<_>>())?;
     }
     Ok(skip)
 }
@@ -1477,19 +1718,10 @@ pub fn prepare(g: &Generation, plan: &mut Plan, builds: Builds) -> Result<BTreeS
 /// wait: a skipped package can be the replacement of a package that leaves,
 /// for example of a network service.
 pub fn apply(plan: &Plan, skip: &BTreeSet<String>) -> Result<()> {
-    // The record has the packages of this apply before the transaction, so that an interruption does not lose them.
-    let mut list: BTreeSet<&String> = plan.made.iter().chain(&plan.install).chain(&plan.explicit).collect();
-    list.retain(|n| !plan.deps.contains(*n) || plan.made.contains(*n));
-    std::fs::write(MADE, serde_json::to_vec(&list)?)?;
+    record_install(plan)?;
     let targets = plan.targets(skip);
-    let installs = !targets.is_empty() || !plan.archive.is_empty();
-    if !targets.is_empty() {
-        report::progress(&format!("Installing {}: {}", count(targets.len(), "package"), report::items(&targets)));
-        let mut args = vec!["-S", "--needed", "--noconfirm", "--ask=4", "--config", CONF];
-        let targets = plan.install_targets(&targets);
-        args.extend(targets.iter().map(String::as_str));
-        transaction(&args)?;
-    }
+    let installs = !targets.is_empty() || !plan.archive.is_empty() || !plan.early.is_empty();
+    install(plan, &targets)?;
     if !plan.archive.is_empty() {
         report::progress(&format!("Installing {} from the Arch Linux Archive: {}", count(plan.archive.len(), "package"), report::items(&plan.archive)));
         let mut args = vec!["-U", "--noconfirm", "--ask=4", "--config", CONF];
@@ -1515,7 +1747,7 @@ pub fn apply(plan: &Plan, skip: &BTreeSet<String>) -> Result<()> {
     };
     let present: BTreeSet<&str> = installed.as_deref().unwrap_or_default().split_whitespace().collect();
     let remains = |name: &&str| installed.is_none() || present.contains(name);
-    let deps: Vec<&str> = plan.deps.iter().map(String::as_str).filter(remains).collect();
+    let deps: Vec<&str> = plan.deps.iter().filter(|n| !plan.install.contains(n) && !plan.early.contains(*n)).map(String::as_str).filter(remains).collect();
     if !deps.is_empty() {
         run_cmd(pacman(&["-D", "--asdeps"]).args(deps))?;
     }
@@ -1590,7 +1822,7 @@ pub fn databases() -> Vec<Option<std::time::SystemTime>> {
 }
 
 /// Full upgrade: all sync databases, the system packages, then changed AUR packages.
-pub fn upgrade(g: &Generation, builds: Builds) -> Result<()> {
+pub fn upgrade(g: &Generation, mut builds: Builds) -> Result<()> {
     write_confs(g)?;
     trust_server(g)?;
     recover_lock()?;
@@ -1604,13 +1836,23 @@ pub fn upgrade(g: &Generation, builds: Builds) -> Result<()> {
             say!("• System upgrade: the packages are up to date.");
         } else {
             report::progress(&format!("Upgrading the system: {}", crate::named("package", "to upgrade", &newer)));
-            download(&[&["-u"][..], &pins].concat())?;
+            download(g, &[&["-u"][..], &pins].concat())?;
             report::step("system upgrade");
             transaction(&[&["-Su", "--noconfirm", "--config", CONF][..], &pins].concat())?;
             crate::handoff::check()?;
         }
     }
     if !builds.queue.is_empty() {
+        if needs_btrfs()? {
+            if !g.m.packages.repo.iter().any(|n| n == "btrfs-progs") || g.m.packages.versions.contains_key("btrfs-progs") {
+                bail!("The build chroot is on Btrfs. Declare btrfs-progs in packages.repo so devtools can create the chroot.");
+            }
+            let tools = Plan { install: vec!["btrfs-progs".into()], made: made(), ..Default::default() };
+            download(g, &["btrfs-progs"])?;
+            record_install(&tools)?;
+            install(&tools, &["btrfs-progs"])?;
+        }
+        prefetch(g, &mut builds, &[])?;
         ensure_chroot()?;
         // An AUR package that did not build stays at its installed version.
         build_dirs(g, builds)?;

@@ -474,13 +474,13 @@ pub fn close(verb: &str, ok: bool) -> i32 {
     code
 }
 
-/// A download whose progress shows every 30 s: the package files with their
-/// sizes, the cache directory, the label, the bytes at the last change, the
-/// time of the last change and the time of the last line.
+/// Only files in the current pacman transaction contribute to its progress.
 struct Download {
-    files: Vec<(String, u64)>,
+    files: BTreeMap<String, u64>,
     cache: String,
+    previous: std::collections::BTreeSet<std::path::PathBuf>,
     label: String,
+    samples: std::collections::VecDeque<(Instant, u64)>,
     done: u64,
     changed: Instant,
     shown: Instant,
@@ -488,58 +488,96 @@ struct Download {
 
 static DOWNLOAD: Mutex<Option<Download>> = Mutex::new(None);
 
-/// Starts or ends the progress of a download of package files with their sizes into the cache directory.
-/// On a terminal, the progress is a live line.
+fn transfers(cache: &str) -> impl Iterator<Item = std::path::PathBuf> {
+    std::fs::read_dir(cache).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("download-"))
+        .map(|e| e.path())
+}
+
 pub fn download(label: &str, cache: &str, files: Option<Vec<(String, u64)>>) {
     end_bar();
-    if let Some(files) = files.as_ref().filter(|_| live()) {
-        let bar = indicatif::ProgressBar::with_draw_target(Some(files.iter().map(|f| f.1).sum()), indicatif::ProgressDrawTarget::stdout());
-        let style = indicatif::ProgressStyle::with_template("  [{bar:20}] {binary_bytes}/{binary_total_bytes} {binary_bytes_per_sec:>11} {msg}");
-        bar.set_style(style.unwrap().progress_chars("=> "));
-        bar.set_message(format!("0/{}", crate::count(files.len(), "package")));
-        start_bar(bar);
-    }
-    *DOWNLOAD.lock().unwrap() = files.map(|files| Download { files, cache: cache.to_string(), label: label.to_string(), done: 0, changed: Instant::now(), shown: Instant::now() });
+    *DOWNLOAD.lock().unwrap() = files.map(|files| Download {
+        files: files.into_iter().collect(),
+        cache: cache.to_string(),
+        previous: transfers(cache).collect(),
+        label: label.to_string(),
+        samples: Default::default(),
+        done: 0,
+        changed: Instant::now(),
+        shown: Instant::now(),
+    });
 }
 
 fn mib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / 1048576.0)
 }
 
-/// Shows the progress of a download every 30 s, and tells when no data
-/// arrived for a minute: the files in the cache directory and in its download
-/// directories of pacman. pacman keeps the complete files in a download
-/// directory and moves them to the cache directory at the end. Returns false
-/// without a download.
 pub fn meter() -> bool {
     let mut guard = DOWNLOAD.lock().unwrap();
     let Some(d) = guard.as_mut() else { return false };
-    if d.shown.elapsed() < Duration::from_secs(if live() { 1 } else { 30 }) {
+    let now = Instant::now();
+    if now.duration_since(d.shown) < Duration::from_secs(if live() { 1 } else { 30 }) {
         return true;
     }
-    d.shown = Instant::now();
-    let loading: Vec<(String, u64)> = std::fs::read_dir(&d.cache)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("download-"))
-        .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
-        .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok()?.len())))
-        .collect();
-    let cached: Vec<u64> = d.files.iter().filter(|(f, _)| Path::new(&d.cache).join(f).exists()).map(|(_, s)| *s).collect();
-    let complete = cached.len() + d.files.iter().filter(|(f, _)| loading.iter().any(|(l, _)| l == f)).count();
-    let done = cached.iter().sum::<u64>() + loading.iter().map(|(_, s)| s).sum::<u64>();
-    let total: u64 = d.files.iter().map(|f| f.1).sum();
-    let state = format!("{} of {}, {} of {} MiB", complete, crate::count(d.files.len(), "package"), mib(done), mib(total));
-    if let Some(bar) = BAR.lock().unwrap().as_ref() {
-        bar.set_position(done);
-        bar.set_message(format!("{complete}/{}", crate::count(d.files.len(), "package")));
-    } else if done != d.done {
-        (d.done, d.changed) = (done, Instant::now());
-        say!("• {}: {state}", d.label);
-    } else if d.changed.elapsed() >= Duration::from_secs(60) {
-        say!("• {}: no data arrived for {} min: {state}", d.label, d.changed.elapsed().as_secs() / 60);
+    d.shown = now;
+    let mut dirs = transfers(&d.cache).filter(|p| !d.previous.contains(p)).peekable();
+    if dirs.peek().is_none() && d.samples.is_empty() && live() {
+        return true;
     }
+    // Pacman moves completed files to the cache. Never count a file twice,
+    // or include signatures and unrelated downloads in the byte count.
+    let mut sizes = BTreeMap::new();
+    for dir in dirs.chain(std::iter::once(d.cache.clone().into())) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file = entry.file_name();
+            let Some(file) = file.to_str() else { continue };
+            let name = file.strip_suffix(".part").unwrap_or(file);
+            let Some((key, expected)) = d.files.get_key_value(name) else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            let size = meta.len().min(*expected);
+            let value = sizes.entry(key).or_insert((0, false));
+            value.0 = value.0.max(size);
+            value.1 |= name == file && size == *expected;
+        }
+    }
+    let done: u64 = sizes.values().map(|v| v.0).sum();
+    let complete = sizes.values().filter(|v| v.1).count();
+    let total: u64 = d.files.values().sum();
+    if live() {
+        if d.samples.is_empty() {
+            end_bar();
+            let bar = indicatif::ProgressBar::with_draw_target(Some(total), indicatif::ProgressDrawTarget::stdout());
+            let style = indicatif::ProgressStyle::with_template("  [{bar:18}] {binary_bytes}/{binary_total_bytes} {msg}");
+            bar.set_style(style.unwrap().progress_chars("=> "));
+            start_bar(bar);
+        }
+        if done < d.done {
+            d.samples.clear();
+        }
+        d.samples.push_back((now, done));
+        while d.samples.len() > 1 && now.duration_since(d.samples[0].0) > Duration::from_secs(10) {
+            d.samples.pop_front();
+        }
+        let (start, bytes) = d.samples[0];
+        let rate = if start == now {
+            String::from("…")
+        } else {
+            format!("{}/s", indicatif::BinaryBytes(((done - bytes) as f64 / now.duration_since(start).as_secs_f64()) as u64))
+        };
+        if let Some(bar) = BAR.lock().unwrap().as_ref() {
+            bar.set_position(done);
+            bar.set_message(format!("{rate} {complete}/{}", d.files.len()));
+        }
+    } else {
+        let state = format!("{} of {}, {} of {} MiB", complete, crate::count(d.files.len(), "package"), mib(done), mib(total));
+        if done != d.done {
+            d.changed = now;
+            say!("• {}: {state}", d.label);
+        } else if d.changed.elapsed() >= Duration::from_secs(60) {
+            say!("• {}: no data arrived for {} min: {state}", d.label, d.changed.elapsed().as_secs() / 60);
+        }
+    }
+    d.done = done;
     true
 }
 

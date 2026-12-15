@@ -153,9 +153,9 @@ fn run(cli: Cli) -> Result<()> {
     }
     let ctx = Ctx { flake, host };
     match cli.verb {
-        Verb::Apply(a) => resilient(|| generation::apply(&ctx, !a.no_plan, !a.no_upgrade, !a.no_config)),
+        Verb::Apply(a) => resilient(!a.no_upgrade, || generation::apply(&ctx, !a.no_plan, !a.no_upgrade, !a.no_config)),
         Verb::Audit => audit::audit(&ctx),
-        Verb::Uninstall => resilient(generation::uninstall),
+        Verb::Uninstall => resilient(false, generation::uninstall),
         Verb::RecordRemoval => unreachable!("main runs the pacman hook before the lock"),
     }
 }
@@ -196,6 +196,7 @@ enum Cause {
 /// prints "timed out", does not count.
 fn cause(e: &anyhow::Error) -> Cause {
     let lines = e.chain().filter_map(|c| c.downcast_ref::<Failed>()).flat_map(|f| f.lines.iter());
+    let mut stale = false;
     for line in lines {
         let l = line.trim();
         let pacman = l.strip_prefix("error: failed retrieving file '").and_then(|r| r.split_once(" : ")).map(|x| x.1);
@@ -207,13 +208,13 @@ fn cause(e: &anyhow::Error) -> Cause {
             .or_else(|| l.ends_with("Truncated tar archive detected while reading data").then_some("transfer closed with"));
         let Some(message) = message else { continue };
         if pacman.is_some() && message.contains("returned error: 404") {
-            return Cause::Stale;
+            stale = true;
         }
         if NETWORK.iter().any(|n| message.contains(n)) {
             return Cause::Network(l.to_string());
         }
     }
-    Cause::Other
+    if stale { Cause::Stale } else { Cause::Other }
 }
 
 /// The pauses before the next attempts after a failure in the network.
@@ -233,10 +234,11 @@ pub static FINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// stop the verb, see `isolated`. Each other failure, for example an
 /// evaluation error, a refused plan or a pacman transaction that fails, stops
 /// pacnix one time with the reason.
-fn resilient(f: impl Fn() -> Result<()>) -> Result<()> {
+fn resilient(upgrade: bool, f: impl Fn() -> Result<()>) -> Result<()> {
     if !handoff::resumed() {
         report::begin();
     }
+    let mut refreshed = false;
     for (attempt, pause) in PAUSES.iter().enumerate().skip(ATTEMPT.load(std::sync::atomic::Ordering::Relaxed)) {
         ATTEMPT.store(attempt, std::sync::atomic::Ordering::Relaxed);
         report::reset();
@@ -248,6 +250,11 @@ fn resilient(f: impl Fn() -> Result<()>) -> Result<()> {
                     report::progress(&format!("Attempt {} of {} failed in the network: {line}. Next attempt in {pause} s, with one download at a time.", attempt + 1, PAUSES.len() + 1));
                     packages::SERIAL.store(true, std::sync::atomic::Ordering::Relaxed);
                     std::thread::sleep(Duration::from_secs(*pause));
+                }
+                Cause::Stale if upgrade && !refreshed && !handoff::resumed() && e.is::<packages::DownloadMiss>() => {
+                    refreshed = true;
+                    report::progress("A mirror lacks a package. Refreshing the databases and repeating the full upgrade once.");
+                    packages::refresh_after_miss();
                 }
                 Cause::Stale => return Err(e.context("the mirror does not have a package of the sync databases, thus the databases or the mirror are old. Run pacnix apply without --no-upgrade, or use a different mirror")),
                 Cause::Other => return Err(e),
@@ -351,6 +358,18 @@ pub fn describe(cmd: &Command) -> String {
             start += 1 + words[start + 1..].iter().take_while(|w| w.contains('=') || w.starts_with('-')).count();
         }
     }
+    if words.len() > start + 10 && words[start] == "pacman" {
+        let mut end = start + 1;
+        while let Some(flag) = words.get(end).filter(|w| w.starts_with('-')) {
+            end += match flag.as_str() {
+                "--config" | "--ignore" | "--print-format" | "--overwrite" => 2,
+                _ => 1,
+            };
+        }
+        if end < words.len() {
+            return format!("{} ({} targets)", words[start..end].join(" "), words.len() - end);
+        }
+    }
     words[start..].join(" ")
 }
 
@@ -408,6 +427,11 @@ pub fn run_cmd(mut cmd: impl BorrowMut<Command>) -> Result<()> {
 /// are kept for the error and the retry policy. Returns the exit status and
 /// the last `keep` lines.
 pub fn forward(cmd: &mut Command, keep: usize, stdout: bool, mut show: impl FnMut(&str) -> bool) -> Result<(ExitStatus, Vec<String>)> {
+    forward_lines(cmd, keep, stdout, true, &mut show)
+}
+
+/// Background source checks share the foreground download meter.
+pub fn forward_lines(cmd: &mut Command, keep: usize, stdout: bool, foreground: bool, mut show: impl FnMut(&str) -> bool) -> Result<(ExitStatus, Vec<String>)> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -419,10 +443,16 @@ pub fn forward(cmd: &mut Command, keep: usize, stdout: bool, mut show: impl FnMu
     let mut child = child.with_context(|| format!("run {}", describe(cmd)))?;
     let mut pipe = std::fs::File::from(read);
     let (mut lines, mut line, mut redraw) = (std::collections::VecDeque::new(), Vec::new(), false);
-    let mut emit = |line: &mut Vec<u8>| {
+    let mut emit = |line: &mut Vec<u8>, redraw: bool| {
         let text = strip_escapes(line);
         line.clear();
         if text.is_empty() {
+            return false;
+        }
+        if redraw {
+            if text.split_whitespace().next().is_some_and(|f| f.parse::<u8>().is_ok()) {
+                show(&text);
+            }
             return false;
         }
         let shown = show(&text);
@@ -437,7 +467,7 @@ pub fn forward(cmd: &mut Command, keep: usize, stdout: bool, mut show: impl FnMu
     };
     let (start, mut quiet, mut buf, mut spinner) = (Instant::now(), Instant::now(), [0u8; 8192], false);
     loop {
-        if !spinner && start.elapsed() >= Duration::from_secs(1) {
+        if foreground && !spinner && start.elapsed() >= Duration::from_secs(1) {
             spinner = report::spinner();
         }
         let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -446,10 +476,9 @@ pub fn forward(cmd: &mut Command, keep: usize, stdout: bool, mut show: impl FnMu
         if !ready && child.try_wait()?.is_some() {
             break;
         }
-        if report::meter() || report::live() {
-            quiet = Instant::now();
-        } else if quiet.elapsed() >= Duration::from_secs(60)
-            && report::heartbeat(&describe(cmd), start.elapsed().as_secs() / 60, &strip_escapes(&line))
+        if !foreground || report::meter() || report::live()
+            || (quiet.elapsed() >= Duration::from_secs(60)
+                && report::heartbeat(&describe(cmd), start.elapsed().as_secs() / 60, &strip_escapes(&line)))
         {
             quiet = Instant::now();
         }
@@ -465,17 +494,17 @@ pub fn forward(cmd: &mut Command, keep: usize, stdout: bool, mut show: impl FnMu
         }
         for &b in &buf[..n] {
             if redraw && b != b'\n' {
-                line.clear();
+                emit(&mut line, true);
             }
             redraw = b == b'\r';
             match b {
-                b'\n' if emit(&mut line) => quiet = Instant::now(),
+                b'\n' if emit(&mut line, false) => quiet = Instant::now(),
                 b'\n' | b'\r' => {}
                 _ => line.push(b),
             }
         }
     }
-    emit(&mut line);
+    emit(&mut line, false);
     if spinner {
         report::end_spinner();
     }

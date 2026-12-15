@@ -71,4 +71,16 @@ apply $h >/dev/null || fail "apply failed"
 out=$(apply $h) || fail "no-op apply failed"
 grep -q '^• Apply done. No changes.' <<<"$out" || { echo "$out"; fail "the second apply has changes"; }
 grep -q '^• Downloading [0-9]' <<<"$out" && { echo "$out"; fail "the no-op apply downloads packages"; }
+
+step "the declared mirrors work before the first build"
+on $h 'sudo cp /etc/pacman.d/mirrorlist /etc/pacnix/mirrors && echo "Server = http://127.0.0.1:9/\$repo/os/\$arch" | sudo tee /etc/pacman.d/mirrorlist >/dev/null'
+scenario $h '{
+  files."/etc/pacman.d/mirrorlist".source = ./mirrors;
+  packages.repo = [ "cowsay" "sl" ];
+  packages.local.remote = ./packages/remote;
+  packages.local.kg-c = ./packages/kg-c;
+}'
+out=$(apply $h) || { echo "$out" | tail -20; fail "the declared mirrors did not apply"; }
+matches "$out" 'Installing 1 package: sl .*Preparing local package 1/1 .*kg-c' || fail "the build started before the independent repository install"
+check $h 'pacman -Q sl kg-c && cmp /etc/pacnix/mirrors /etc/pacman.d/mirrorlist' "the packages or declared mirrors are missing"
 pass

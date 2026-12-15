@@ -219,10 +219,30 @@ pub fn plan(g: &Generation, old: &Generation, all: bool) -> Result<Plan> {
     Ok(plan)
 }
 
+/// sudo can allocate a pseudoterminal even when the login is on a VT.
+fn login_console() -> Option<String> {
+    let tty = output(cmd("loginctl", &["show-session", "self", "-p", "TTY", "--value"])).unwrap_or_default();
+    let tty = if tty.trim().is_empty() {
+        std::fs::read_link("/proc/self/fd/0").ok()?.strip_prefix("/dev").ok()?.to_str()?.to_string()
+    } else {
+        tty.trim().to_string()
+    };
+    tty.strip_prefix("tty")?.parse::<u32>().ok()?;
+    Some(format!("getty@{tty}.service"))
+}
+
 /// A systemctl command as an isolated step: a unit that does not start or stop
 /// does not stop the apply, as with switch-to-configuration of NixOS. `step`
 /// is the command that the next apply runs again.
 fn systemctl(step: &str, args: &[&str]) -> Result<bool> {
+    static CONSOLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let ["start" | "restart" | "try-restart", unit] = args
+        && let Some(console) = CONSOLE.get_or_init(login_console)
+        && (*unit == console || output(cmd("systemctl", &["show", "-P", "Conflicts", unit])).unwrap_or_default().split_whitespace().any(|u| u == console))
+    {
+        report::last(format!("• To keep this console open, {unit} waits for reboot. Reboot to start it."));
+        return Ok(report::passed(step));
+    }
     isolated(step, || run_cmd(cmd("systemctl", &["--quiet"]).args(args)))
 }
 
