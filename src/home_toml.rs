@@ -19,6 +19,36 @@ pub struct Spec {
     array_keys: BTreeMap<String, String>,
 }
 
+impl Spec {
+    fn resolve(&mut self, mut check: impl FnMut(&str) -> Result<bool>) -> Result<()> {
+        fn visit(value: &mut Json, check: &mut impl FnMut(&str) -> Result<bool>) -> Result<()> {
+            match value {
+                Json::Object(fields) if fields.contains_key("$check") => {
+                    ensure!(fields.len() == 1, "Use tomlCheck as a single value.");
+                    let name = fields["$check"].as_str().context("Give tomlCheck an install note name.")?;
+                    *value = Json::Bool(check(name)?);
+                }
+                Json::Object(fields) => {
+                    for field in fields.values_mut() {
+                        visit(field, check)?;
+                    }
+                }
+                Json::Array(items) => {
+                    for item in items {
+                        visit(item, check)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for value in self.settings.values_mut() {
+            visit(value, &mut check)?;
+        }
+        Ok(())
+    }
+}
+
 // Only selected leaves enter the private record. TOML literals retain types
 // (including dates and non-finite floats) across a JSON round trip.
 #[derive(Default, Serialize, Deserialize, PartialEq, Clone)]
@@ -394,17 +424,29 @@ impl Change {
         Ok(action)
     }
 
+    pub fn path(&self) -> String {
+        self.record.target.path()
+    }
+
+    pub fn apply_checked(mut self, mut check: impl FnMut(&str, &str) -> bool) -> Result<()> {
+        let user = &self.record.target.user;
+        self.spec.as_mut().unwrap().resolve(|name| Ok(check(user, name)))?;
+        self.apply()
+    }
+
     pub fn apply(&self) -> Result<()> {
-        let path = self.record.target.path();
+        let path = self.path();
         crate::isolated(&format!("update TOML settings in {path}"), || {
-            self.reconcile(true)?;
+            if let Some(i) = self.reconcile(true)? {
+                crate::report::home_file(&path, i);
+            }
             Ok(())
         })?;
         Ok(())
     }
 }
 
-pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
+pub fn plan(g: &Generation, lines: &mut [Lines; 3], checked: &mut Vec<Change>) -> Result<Vec<Change>> {
     let mut changes = BTreeMap::new();
     match fs::read_dir(Path::new(STATE).join("toml")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -460,8 +502,27 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
             change.spec = Some(spec.clone());
         }
     }
-    for (path, change) in &changes {
-        if let Some(i) = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))? {
+    let checks: BTreeMap<_, _> = g.m.install_steps.iter().filter_map(|n| Some((n.name.as_str(), &n.check.as_ref()?.user))).collect();
+    let mut immediate = Vec::new();
+    for (path, mut change) in changes {
+        let mut dynamic = false;
+        let original = change.spec.clone();
+        if let Some(spec) = &mut change.spec {
+            spec.resolve(|name| {
+                let user = checks.get(name)
+                    .with_context(|| format!("Give tomlCheck in {path} an install note with a check. Check {name}."))?;
+                ensure!(**user == change.record.target.user, "The check for {name} must run as the owner of {path}.");
+                dynamic = true;
+                Ok(false)
+            })?;
+        }
+        let action = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))?;
+        if dynamic {
+            change.spec = original;
+            checked.push(change);
+            continue;
+        }
+        if let Some(i) = action {
             let verb = ["Creating", "Changing", "Deleting"][i];
             let note = match (i, &change.spec) {
                 (1, Some(_)) => " (pacnix keeps the original settings)",
@@ -470,6 +531,7 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
             };
             lines[i].push((path.clone(), format!("{verb} TOML file {path}{note}")));
         }
+        immediate.push(change);
     }
-    Ok(changes.into_values().collect())
+    Ok(immediate)
 }

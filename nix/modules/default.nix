@@ -20,7 +20,7 @@
         options = {
           settings = lib.mkOption {
             type = lib.types.attrsOf lib.types.anything;
-            description = "Set values by key. Use null to remove a key.";
+            description = "Set values by key. Use null to remove a key. Use pacnix.lib.tomlCheck NAME for a boolean. Apply sets it to true only if the install note check for this user succeeds and the user bus is available.";
           };
           arrayKeys = lib.mkOption {
             type = lib.types.attrsOf lib.types.str;

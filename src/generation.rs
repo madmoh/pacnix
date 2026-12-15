@@ -411,6 +411,9 @@ impl Plan {
             say!("• Planned changes ({}):", lines.len());
         }
         lines.iter().for_each(|l| say!("{}", report::plan_line(l)));
+        for change in &self.home.checked {
+            say!("• After setup, pacnix checks {} and keeps the original TOML settings.", change.path());
+        }
         self.secure.notes().iter().for_each(|n| say!("• Note: {n}"));
         Ok(())
     }
@@ -519,14 +522,13 @@ pub fn apply(ctx: &Ctx, show: bool, upgrade: bool, configure: bool) -> Result<()
         plan = Some((b, fetched));
     }
     if configure {
-        activate(ctx, target.clone(), plan)?;
+        let checked = activate(ctx, target.clone(), plan)?;
         commit(&target)?;
+        trust::news_read(read);
+        notes::apply(&target, checked)?;
     } else {
         packages::clean_staging()?;
-    }
-    trust::news_read(read);
-    if configure {
-        report::setup_actions(notes::apply(&target)?);
+        trust::news_read(read);
     }
     Ok(())
 }
@@ -556,7 +558,7 @@ fn preflight(plan: &mut Plan) -> Result<()> {
 }
 
 /// Brings the system to the target generation. The profile is not changed.
-fn activate(ctx: &Ctx, target: Generation, plan: Option<(Plan, packages::Builds)>) -> Result<()> {
+fn activate(ctx: &Ctx, target: Generation, plan: Option<(Plan, packages::Builds)>) -> Result<Vec<crate::home_toml::Change>> {
     packages::recover_lock()?;
     let (mut plan, builds) = match plan {
         Some(plan) => plan,
@@ -606,7 +608,7 @@ fn activate(ctx: &Ctx, target: Generation, plan: Option<(Plan, packages::Builds)
         packages::prune(&plan.target)?;
     }
     report::save_retries();
-    Ok(())
+    Ok(plan.home.checked)
 }
 
 /// Removes pacnix and keeps the system as configured: the declared files,

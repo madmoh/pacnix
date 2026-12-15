@@ -3,6 +3,81 @@ size=(2 2048 1)
 source "$(dirname "$0")/../lib.sh"
 fresh "$h" "$cache/base-20261101.620452.qcow2"
 
+step "resolve user checks after setup on the first apply"
+on "$h" 'sudo useradd -m offline && test ! -S /run/user/$(id -u offline)/bus && test -S /run/user/$(id -u)/bus'
+conditional='{ tomlCheck, ... }: {
+  installNotes = {
+    ready = {
+      check = { user = "arch"; command = [ "/usr/bin/test" "-e" "ready" ]; };
+      action = [ "/usr/bin/touch" "ready" ];
+    };
+    present = {
+      message = "Add the account.";
+      check = { user = "arch"; command = [ "/usr/bin/test" "-e" "present" ]; };
+    };
+    error = {
+      message = "Check the account.";
+      check = { user = "arch"; command = [ "/usr/bin/test" "x" "-eq" "y" ]; };
+    };
+    offline = {
+      message = "Start a session.";
+      check = { user = "offline"; command = [ "/usr/bin/true" ]; };
+    };
+  };
+  home.toml.offline."offline.toml".settings.enabled = tomlCheck "offline";
+  home.toml.arch."checks.toml" = {
+    arrayKeys.accounts = "id";
+    settings = {
+      ready = tomlCheck "ready";
+      accounts = [
+        { id = "one"; enabled = tomlCheck "present"; }
+        { id = "two"; enabled = tomlCheck "ready"; }
+        { id = "three"; enabled = tomlCheck "error"; }
+      ];
+    };
+  };
+}'
+on "$h" 'printf "[[accounts]]\nid = \"one\"\nenabled = true\nextra = 42\n" >checks.toml'
+scenario "$h" "$conditional"
+out=$(plan "$h")
+has "$out" "After setup, pacnix checks /home/arch/checks.toml" || fail "missing conditional plan"
+check "$h" 'test ! -e ready && grep -q "enabled = true" checks.toml' "plan ran setup or changed the file"
+apply "$h" --no-upgrade
+verify_checks() {
+	on "$h" "python - $1" <<'PY'
+import pathlib, sys, tomllib
+data = tomllib.loads(pathlib.Path("checks.toml").read_text())
+assert data == dict(ready=True, accounts=[
+    dict(id="one", enabled=sys.argv[1] == "true", extra=42),
+    dict(id="two", enabled=True),
+    dict(id="three", enabled=False),
+]), data
+PY
+}
+verify_checks false
+check "$h" 'sudo grep -qx "enabled = false" /home/offline/offline.toml' "enabled without a user bus"
+step "refresh checks on the same generation"
+generation=$(on "$h" "readlink -f /nix/var/nix/profiles/pacnix")
+on "$h" 'touch present'
+plan "$h"
+verify_checks false
+apply "$h" --no-upgrade
+verify_checks true
+stamp=$(on "$h" "stat -c '%i %y' checks.toml")
+apply "$h" --no-upgrade
+[[ $stamp == "$(on "$h" "stat -c '%i %y' checks.toml")" ]] || fail "rewrote unchanged check results"
+on "$h" 'rm present'
+apply "$h" --no-upgrade
+verify_checks false
+[[ $generation == "$(on "$h" "readlink -f /nix/var/nix/profiles/pacnix")" ]] || fail "checks changed the generation"
+scenario "$h" "${conditional/tomlCheck \"present\"/tomlCheck \"offline\"}"
+if plan "$h"; then fail "accepted a check for another user"; fi
+scenario "$h" "${conditional/tomlCheck \"present\"/tomlCheck \"unknown\"}"
+if plan "$h"; then fail "accepted an unknown check"; fi
+scenario "$h" ''
+apply "$h" --no-upgrade
+check "$h" 'grep -q "enabled = true" checks.toml && grep -q "extra = 42" checks.toml' "lost original settings"
+
 step "adopt selected fields and append rows"
 file=.config/demo/profiles.toml
 on "$h" "mkdir -p .config/demo && cat >$file" <<'TOML'
