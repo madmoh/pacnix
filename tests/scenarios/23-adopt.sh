@@ -50,7 +50,8 @@ apply $h >/dev/null || fail "the restore failed"
 after=$(on $h "$sum")
 [[ $before == "$after" ]] || { diff <(echo "$before") <(echo "$after"); fail "the originals did not come back"; }
 check $h 'test -e /swapfile' "apply deleted the swap file"
-pacnix $h audit <<<a >/dev/null || fail "audit with the answer a failed"
+number=$(pacnix $h audit | awk '$2 == "/swapfile" {print $1}')
+pacnix $h audit <<<"$number" >/dev/null || fail "the audit failed to delete the swap file"
 refute $h 'test -e /swapfile' "the audit did not delete the swap file"
 refute $h 'getent passwd alice || getent group team' "the user or the group that pacnix created stays"
 check $h 'test -d /home/alice' "the home directory of the deleted user is gone"

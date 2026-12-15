@@ -172,7 +172,6 @@ pub struct Claim {
 #[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct AuditSpec {
-    pub ignore: Vec<String>,
     /// The claim patterns of the pacnix modules.
     #[serde(default)]
     pub builtin: Vec<String>,

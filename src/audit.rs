@@ -233,6 +233,7 @@ fn agree(key: Kind, form: Kind) -> bool {
 /// paths that package tmpfiles rules create.
 struct Evidence<'a> {
     former: Vec<(u64, String, bool, Vec<String>, GlobSet, GlobSet)>,
+    former_system: BTreeSet<String>,
     names: BTreeSet<String>,
     programs: BTreeMap<String, String>,
     desktop: BTreeSet<String>,
@@ -261,12 +262,14 @@ struct Evidence<'a> {
 impl<'a> Evidence<'a> {
     fn new(current: &Generation, inventory: &'a str, owned: &BTreeSet<String>) -> Result<Self> {
         let mut former = Vec::new();
+        let mut former_system = BTreeSet::new();
         for (n, g) in history()?.into_iter().rev() {
             for (feature, c) in g.m.claims {
                 let now = current.m.claims.get(&feature);
                 let system: Vec<String> = c.system.into_iter().filter(|p| !now.is_some_and(|n| n.system.contains(p))).collect();
                 let home: Vec<String> = c.home.into_iter().filter(|p| !now.is_some_and(|n| n.home.contains(p))).collect();
                 if !system.is_empty() || !home.is_empty() {
+                    former_system.extend(system.iter().cloned());
                     former.push((n, feature, now.is_some(), home.clone(), globs(system), globs(home)));
                 }
             }
@@ -346,6 +349,7 @@ impl<'a> Evidence<'a> {
             dkms,
             containers,
             former,
+            former_system,
             names,
             programs: inventory.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, p)| Some((p.strip_prefix("/usr/bin/")?.to_string(), n.to_string()))).filter(|(p, _)| !p.is_empty() && !p.contains('/')).collect(),
             desktop: desktop.map(str::to_string).collect(),
@@ -355,8 +359,7 @@ impl<'a> Evidence<'a> {
 
     /// Whether a path is a leftover (a former claim, a path of a removed package
     /// or a link to a path that does not exist), and its note. A system path compares its own name, a home path
-    /// its `app_name`; rel is the path in the home directory. A clue whose name is also the name of a removed package tells
-    /// it, and the path is no leftover.
+    /// its `app_name`; rel is the path in the home directory. A matching name alone gives a clue.
     fn of(&self, path: &str, rel: Option<&str>) -> (bool, String) {
         let found = self.former.iter().find(|(.., s, h)| match rel {
             // A path below a former claim is part of the data of that claim.
@@ -404,7 +407,7 @@ impl<'a> Evidence<'a> {
             };
         }
         if let Some(r) = removed {
-            return (true, format!(" (the name is the same as {})", what(r)));
+            return (false, format!(" (the name is the same as {})", what(r)));
         }
         let weak = rel.is_none().then(|| self.in_package_dir(path)).flatten().or_else(|| self.holds(path)).or_else(|| link.map(|t| format!("a link to {t}")));
         (false, weak.map(|clue| format!(" ({clue})")).unwrap_or_default())
@@ -505,13 +508,13 @@ pub fn audit(ctx: &Ctx) -> Result<()> {
     let owned: BTreeSet<String> = inventory.lines().filter_map(|l| l.split_once(' ')).map(|(_, p)| p.trim_end_matches('/').to_string()).collect();
     let evidence = Evidence::new(&g, &inventory, &owned)?;
     // The walk enters the directories above a declared file and above the fixed part of a system claim.
-    let fixed = g.m.claims.values().flat_map(|c| &c.system).map(|p| {
+    let fixed = g.m.claims.values().flat_map(|c| &c.system).chain(&evidence.former_system).map(|p| {
         let p = Path::new(p.trim_end_matches('/'));
         let literal: std::path::PathBuf = p.components().take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '[', '{'])).collect();
         if literal == p { literal.parent().map(Path::to_path_buf).unwrap_or_default() } else { literal }
     });
     let parents: BTreeSet<String> = g.m.files.keys().filter_map(|p| Some(Path::new(p).parent()?.to_path_buf())).chain(fixed).flat_map(|p| p.ancestors().map(|a| a.display().to_string()).collect::<Vec<_>>()).collect();
-    let claimed = globs(g.m.claims.values().flat_map(|c| c.system.clone()).chain(g.m.audit.ignore.clone()));
+    let claimed = globs(g.m.claims.values().flat_map(|c| c.system.clone()));
     let mut walk = walkdir::WalkDir::new("/").into_iter();
     while let Some(entry) = walk.next() {
         // An entry that cannot be read or that disappears does not stop the walk.
@@ -584,7 +587,6 @@ pub fn audit(ctx: &Ctx) -> Result<()> {
         let stale = c.home.iter().filter(own).filter(|p| evidence.homes.iter().all(|h| none(&format!("{}/{p}", globset::escape(h)))));
         report.extend(stale.map(|p| format!("Claim that matches no path: {p} (home claim of feature {feature})")));
     }
-    report.extend(g.m.audit.ignore.iter().filter(|p| none(p)).map(|p| format!("Pattern of audit.ignore that matches no path: {p}")));
 
     let units = crate::units::plan(&g, &g, true)?;
     report.extend(units.disable.iter().map(|u| format!("Enabled unit not declared and not enabled by a vendor preset: {u}")));
@@ -632,8 +634,7 @@ pub fn audit(ctx: &Ctx) -> Result<()> {
 /// A path that the audit found: whether it is a leftover (Evidence::of), its line and the path.
 type Found = (bool, String, String);
 
-/// Asks which leftovers to delete, as the AUR helpers
-/// ask: a for all, Enter or n for none, or the numbers and ranges, for example
+/// Asks which leftovers to delete. Enter numbers or ranges, for example
 /// 1 3-5. As with pacman, the answer comes from standard input, also without a
 /// terminal, and nothing is deleted at its end. The leftovers that stay show
 /// again in the next audit. Returns the number of deleted leftovers.
@@ -646,7 +647,7 @@ fn clean(g: &Generation, leftovers: &[&str]) -> Result<usize> {
         say!("• To delete leftovers, run pacnix audit with the output in the terminal.");
         return Ok(0);
     }
-    print!("Delete leftovers? [a]ll, [N]one, or numbers such as 1 3-5: ");
+    print!("Delete which leftovers? Type numbers (1 3-5) or press Enter to keep all. ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     if std::io::stdin().read_line(&mut answer)? == 0 {
@@ -655,7 +656,6 @@ fn clean(g: &Generation, leftovers: &[&str]) -> Result<usize> {
     let answer = answer.trim().to_lowercase();
     let chosen: BTreeSet<usize> = match answer.as_str() {
         "" | "n" | "none" => BTreeSet::new(),
-        "a" | "all" => (1..=leftovers.len()).collect(),
         _ => {
             let mut set = BTreeSet::new();
             for w in answer.split([' ', ',']).filter(|w| !w.is_empty()) {
@@ -673,8 +673,7 @@ fn clean(g: &Generation, leftovers: &[&str]) -> Result<usize> {
     Ok(chosen.len())
 }
 
-/// Shows the number of items first. Then the paths with no evidence, the
-/// paths with a clue and the other items, under one heading for each kind.
+/// Shows unclaimed paths with any clues, then the other differences.
 /// Last, the numbered leftovers: the paths with the evidence of a removed
 /// package or a former claim, and the links to paths that do not exist, for
 /// the question of `clean`.
@@ -685,6 +684,7 @@ fn print(report: &[String], paths: &[Found]) {
     }
     let unowned: Vec<&str> = paths.iter().filter(|p| !p.0).map(|p| p.1.as_str()).collect();
     if !unowned.is_empty() {
+        say!("• Each unclaimed directory includes its contents. These paths stay.");
         say!("• Paths that no package, declaration or claim owns ({}):", unowned.len());
         unowned.iter().for_each(|p| say!("  {p}"));
     }
@@ -700,7 +700,7 @@ fn print(report: &[String], paths: &[Found]) {
         say!("• {kind} ({}):", items.len());
         items.iter().for_each(|i| say!("  {i}"));
     }
-    say!("• Apply corrects the managed files, the declared units, the boot files and the TPM2 keys. It never removes a package that it did not install. Declare each other difference, add it to claims or audit.ignore, or remove it.");
+    say!("• Apply corrects the managed files, the declared units, the boot files and the TPM2 keys. It never removes a package that it did not install.");
     let leftovers: Vec<&str> = paths.iter().filter(|p| p.0).map(|p| p.1.as_str()).collect();
     if !leftovers.is_empty() {
         say!("• Leftovers of removed packages and features, and broken links ({}):", leftovers.len());
@@ -806,9 +806,9 @@ const SKELETON: &[&str] = &[".bashrc", ".bash_profile", ".bash_logout"];
 /// Home files that the deletion of the data of a removed feature keeps.
 const SHELL_FILES: &[&str] = &[".bashrc", ".bash_profile", ".bash_logout", ".bash_history"];
 
-/// Lists the entries of each home directory that no claim, no audit.ignore
-/// pattern, no Home Manager file, no XDG user directory and no unchanged
-/// skeleton file explains. The walk lists the entries of the home directory,
+/// Lists the entries of each home directory that no claim, Home Manager
+/// file, XDG user directory or unchanged skeleton file explains.
+/// The walk lists the entries of the home directory,
 /// of the directories in CONTAINERS, and of each directory above a Home
 /// Manager file or above the fixed part of a pattern. Another directory shows
 /// as one entry for all of its content. The walk does not follow links.
@@ -816,7 +816,7 @@ fn home(g: &Generation, evidence: &Evidence, paths: &mut Vec<Found>) -> Result<(
     let claims: Vec<&String> = g.m.claims.values().flat_map(|c| &c.home).collect();
     for (dir, managed) in homes(g)? {
         let base = globset::escape(&dir);
-        let patterns: Vec<String> = claims.iter().map(|c| format!("{base}/{c}")).chain([format!("{base}/**/*.pacnix-hm-backup")]).chain(g.m.audit.ignore.iter().cloned()).collect();
+        let patterns: Vec<String> = claims.iter().map(|c| format!("{base}/{c}")).chain([format!("{base}/**/*.pacnix-hm-backup")]).collect();
         let set = globs(patterns.clone());
         // The walk also goes down to the paths that features claimed before.
         let patterns: Vec<String> = patterns.into_iter().chain(evidence.former.iter().flat_map(|f| f.3.iter().map(|c| format!("{base}/{c}")))).collect();

@@ -13,9 +13,7 @@ in
       };
     });
   };
-  options.audit.ignore = mkOption {
-    type = types.listOf types.str;
-    default = [ ];
-    description = "Glob patterns of paths that the audit does not report.";
-  };
+  imports = [
+    (lib.mkRemovedOptionModule [ "audit" "ignore" ] "Remove this setting. Claim only paths that a feature creates. Leave personal files unclaimed.")
+  ];
 }

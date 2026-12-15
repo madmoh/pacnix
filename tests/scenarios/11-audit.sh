@@ -4,15 +4,14 @@
 # last, numbered, with the feature that claimed it, and asks which leftovers to
 # delete: at the end of the input nothing goes, a number deletes one leftover,
 # and the others show again in the next audit. The rm of the interactive shell
-# of the owner deletes, thus an alias of rm applies. The answer a deletes all,
+# of the owner deletes, thus an alias of rm applies. A range deletes the selected paths,
 # except a declared file, a path that a feature of the configuration claims and
 # a bash file.
 # The audit of a home directory lists visible and hidden entries, the entries
 # of ~/.config, ~/.cache and ~/.local with its children, and the siblings of a
 # Home Manager file and of a claimed path. An unexplained directory is one
 # entry, and a link is not followed. An XDG user directory, also a nested one
-# or one with an absolute path, a path that audit.ignore matches, also below
-# **, and an unchanged bash skeleton file are explained; a FIFO does not stop
+# or one with an absolute path, and an unchanged bash skeleton file are explained; a FIFO does not stop
 # the audit. A claim explains a bash file.
 # A system link to a file of a package, also through a second link, is
 # explained, for example the fontconfig links in /etc/fonts/conf.d. A link to a
@@ -29,12 +28,12 @@
 # other differences, and last the leftovers: the paths that a feature claimed
 # before, also when the feature still exists and no longer claims the path. The
 # names of the directories above a path do not count. A claim of the
-# configuration and an audit.ignore pattern that match no path show, the claims
+# configuration that matches no path shows. The claims
 # of the pacnix modules do not.
 # When apply removes a package, the audit offers what it left as leftovers:
 # the paths of its tmpfiles rules and unit directories, also in a home
-# directory, the files of its system user, its .pacsave files and the paths
-# with the name of the package, a program or a desktop ID. A rule for a path
+# directory, the files of its system user, and its .pacsave files. A matching name alone
+# gives a clue. A rule for a path
 # that an installed package owns makes no leftovers below it. When the leftovers
 # go, the record of the package goes too. An application that was removed
 # before it made a path has no match.
@@ -54,7 +53,7 @@ echo "$out"
 grep -q '/srv/demo\|\.cache/demo' <<<"$out" && fail "the audit lists claimed paths"
 step "remove the feature: apply keeps its data, and the audit deletes the selected leftovers"
 scenario $h ''
-out=$(pacnix $h audit <<<a) || { echo "$out" | tail; fail "audit before the apply failed"; }
+out=$(pacnix $h audit <<<1) || { echo "$out" | tail; fail "audit before the apply failed"; }
 has "$out" '• The configuration differs from the active configuration. Run pacnix apply, then pacnix audit can delete the leftovers.' || { echo "$out" | tail; fail "the audit offers to delete data of the active configuration"; }
 check $h 'test -e /srv/demo/index.html && test -e ~/.cache/demo/page' "the audit deleted data of the active configuration"
 out=$(apply $h) || { echo "$out" | tail; fail "apply failed"; }
@@ -65,7 +64,7 @@ out=$(pacnix $h audit) || fail "audit failed"
 echo "$out"
 has "$out" '• Leftovers of removed packages and features, and broken links (2): 1 /home/arch/.cache/demo (claimed by feature demo in generation' || fail "the audit does not list ~/.cache/demo first with its origin"
 matches "$out" '2 /srv/demo \(claimed by feature demo in generation [0-9]+; the feature is no longer enabled\)' || fail "the audit does not list /srv/demo with its origin"
-has "$out" 'Delete leftovers? [a]ll, [N]one, or numbers such as 1 3-5:' || fail "the audit does not ask which leftovers to delete"
+has "$out" 'Delete which leftovers? Type numbers (1 3-5) or press Enter to keep all.' || fail "the audit does not ask which leftovers to delete"
 check $h 'test -e /srv/demo/index.html && test -e ~/.cache/demo/page' "the audit deleted data at the end of the input"
 out=$(pacnix $h audit <<<'1 3') && fail "the audit accepted a number that is not in the list"
 has "$out" '• Error: 3 is not a number or a range of the list, thus nothing is deleted. Run pacnix audit again' || { echo "$out" | tail; fail "wrong error for a number that is not in the list"; }
@@ -76,8 +75,9 @@ refute $h 'test -e /srv/demo' "the answer 2 did not delete /srv/demo"
 check $h 'test -e ~/.cache/demo/page' "the answer 2 deleted ~/.cache/demo"
 has "$(pacnix $h audit)" '• Leftovers of removed packages and features, and broken links (1): 1 /home/arch/.cache/demo' || fail "the next audit does not show the leftover that stays"
 on $h "printf '%s\n' 'trash() { shift 2; mkdir -p /tmp/trash && mv -t /tmp/trash -- \"\$@\"; } # probe' 'alias rm=trash # probe' >>~/.\${SHELL##*/}rc"
-pacnix $h audit <<<a >/dev/null || fail "audit with the answer a failed"
-refute $h 'test -e ~/.cache/demo' "the answer a did not delete ~/.cache/demo"
+pacnix $h audit <<<a >/dev/null && fail "the audit accepted a blanket deletion"
+pacnix $h audit <<<1 >/dev/null || fail "the audit failed to delete item 1"
+refute $h 'test -e ~/.cache/demo' "the answer 1 did not delete ~/.cache/demo"
 check $h 'test -e /tmp/trash/demo/page' "the audit did not use the rm alias of the user"
 on $h 'sed -i "/# probe$/d" ~/.${SHELL##*/}rc'
 step "remove the feature again and delete its data"
@@ -87,15 +87,15 @@ apply $h >/dev/null || fail "apply failed"
 on $h 'mkdir -p ~/.cache/demo/keep && curl -fs -o ~/.cache/demo/page localhost:8081' || fail "the demo service does not answer"
 scenario $h '{ files."/srv/demo/keep.txt".text = "kept\n"; claims.other.home = [ ".cache/demo/keep" ]; claims.arch.home = [ ".bash_logout" ]; }'
 apply $h || fail "apply failed"
-pacnix $h audit <<<a >/dev/null || fail "audit with the answer a failed"
+pacnix $h audit <<<1-2 >/dev/null || fail "the audit failed to delete items 1 and 2"
 refute $h 'test -e /srv/demo/index.html || test -e ~/.cache/demo/page' "the data of the removed feature remains"
 check $h 'test "$(cat /srv/demo/keep.txt)" = kept && test -d ~/.cache/demo/keep' "a declared file or a claimed path is deleted"
 check $h 'test -s ~/.bash_history' "the deletion of the data of a removed feature deleted ~/.bash_history"
 step "the audit of a home directory"
-scenario $h '{ features.home.enable = true; units.mask = [ "fstrim.service" ]; packages.repo = [ "fontconfig" "linux-headers" "dkms" "v4l2loopback-dkms" ]; packages.local.desk = ./packages/desk; claims.other.home = [ ".var/app/org.demo/cache" ".local/share/uv" ".config/gone" ]; claims.other.system = [ "/srv/gone" ]; audit.ignore = [ "/home/arch/.cache/ignored*" "/home/arch/.local/lib/**/keep" "/srv/gone*" ]; }'
+scenario $h '{ features.home.enable = true; units.mask = [ "fstrim.service" ]; packages.repo = [ "fontconfig" "linux-headers" "dkms" "v4l2loopback-dkms" ]; packages.local.desk = ./packages/desk; claims.other.home = [ ".var/app/org.demo/cache" ".local/share/uv" ".config/gone" ]; claims.other.system = [ "/srv/gone" ]; }'
 apply $h >/dev/null || fail "apply failed"
-on $h 'cd ~ && touch notes.txt .bash_history && mkdir -p .local/state/foo .local/bin .local/lib/x/deep .config/app/a .config/app/b Documents Music Work/Templates Work/Pictures Work/other .var/app/org.demo/cache .var/app/org.demo/data .var/app/other .var/app/org.pacnix.Desk .config/fontconfig .config/darkhttpd .desk-tool .cache/ignored-x &&
-	touch .local/bin/tool .local/lib/x/deep/keep .local/lib/x/deep/other .config/demo/extra.conf && ln -s /etc .config/linkdir && cp /etc/skel/.bashrc /etc/skel/.bash_profile . && echo "# mine" >>.bash_profile && rm -f .bash_logout && mkfifo .bash_logout &&
+on $h 'cd ~ && touch notes.txt .bash_history && mkdir -p .local/state/foo .local/bin .local/lib/x/deep .config/app/a .config/app/b Documents Music Work/Templates Work/Pictures Work/other .var/app/org.demo/cache .var/app/org.demo/data .var/app/other .var/app/org.pacnix.Desk .config/fontconfig .config/darkhttpd .desk-tool .cache/desk/papers &&
+	touch .cache/desk/papers/article.pdf .local/bin/tool .local/lib/x/deep/keep .local/lib/x/deep/other .config/demo/extra.conf && ln -s /etc .config/linkdir && cp /etc/skel/.bashrc /etc/skel/.bash_profile . && echo "# mine" >>.bash_profile && rm -f .bash_logout && mkfifo .bash_logout &&
 	printf "XDG_DOCUMENTS_DIR=\"\$HOME/Documents\"\nXDG_DESKTOP_DIR=\"\$HOME\"\nXDG_MUSIC_DIR=\"\$HOME/\`echo Music\`\"\nXDG_TEMPLATES_DIR=\"\$HOME/Work/Templates\"\nXDG_PICTURES_DIR=\"/home/arch/Work/Pictures\"\n" >.config/user-dirs.dirs'
 on $h 'mkdir -p ~/.local/share/uv/tools/ku-banner/bin ~/.local/share/icons ~/.cache/desktray ~/.cache/ku-banner && touch ~/.local/share/uv/tools/ku-banner/bin/ku-banner ~/.local/share/icons/org.pacnix.Desk.desktop.png ~/.desk-toolrc ~/.cache/desk-tool-recovery &&
 	ln -s ../share/uv/tools/ku-banner/bin/ku-banner ~/.local/bin/ku-banner && sudo systemctl mask --quiet debug-shell.service' || fail "the home paths with clues cannot be made"
@@ -139,18 +139,17 @@ done
 for l in '.config/gone (home claim of feature other)' '/srv/gone (feature other)'; do
 	audit_has "$out" 'Claim that matches no path' "$l" || fail "the audit does not show the claim that matches no path: $l"
 done
-audit_has "$out" 'Pattern of audit.ignore that matches no path' '/srv/gone*' || fail "the audit does not show the audit.ignore pattern that matches no path"
 grep -qE '^  .*\((home claim of )?feature (arch|pacnix)\)$' <<<"$out" && fail "the audit shows a claim of the pacnix modules"
 audit_has "$out" 'Claim that matches no path' '.var/app/org.demo/cache (home claim of feature other)' && fail "the audit shows a claim that matches a path"
 audit_has "$out" 'File .pacnew' /etc/demo.conf.pacnew || fail "the audit does not list /etc/demo.conf.pacnew"
 grep -q '/etc/demo-pkg\|/etc/demo-chain\|/etc/fonts' <<<"$out" && fail "the audit lists a link to a file of a package"
-for p in notes.txt .local/state/foo .local/bin/tool .local/lib/x/deep/other Work/other .config/demo/extra.conf .config/app .config/linkdir Music .bash_profile .bash_logout .var/app/org.demo/data .var/app/other; do
+for p in notes.txt .local/state/foo .local/bin/tool .local/lib .cache/desk Work/other .config/demo/extra.conf .config/app .config/linkdir Music .bash_profile .bash_logout .var/app/org.demo/data .var/app/other; do
 	audit_has "$out" paths "/home/arch/$p" || fail "the audit does not list ~/$p"
 done
 # pacnix never deletes a bash file: the former claim is a note, not a leftover to delete.
 audit_has "$out" paths '/home/arch/.bash_history (claimed by feature disposable in generation 4; the feature is no longer enabled)' || fail "the audit does not list ~/.bash_history with its former claim"
 grep -qE '^ *[0-9]+  /home/arch/.bash_history' <<<"$out" && fail "the audit offers to delete ~/.bash_history"
-for p in .config/app/a .config/demo/settings.conf Documents Work Work/Templates Work/Pictures .local/lib .local/lib/x .local/lib/x/deep/keep .bashrc .cache/ignored-x .var/app/org.demo/cache .var .var/app .config/linkdir/passwd .config/Code; do
+for p in .config/app/a .config/demo/settings.conf Documents Work Work/Templates Work/Pictures .local/lib/x .local/lib/x/deep/keep .bashrc .cache/desk/papers .var/app/org.demo/cache .var .var/app .config/linkdir/passwd .config/Code; do
 	audit_has "$out" paths "/home/arch/$p" && fail "the audit lists ~/$p"
 done
 on $h "sudo rm -rf /var/lib/dkms/v4l2loopback/0.0.1 /var/lib/dkms/v4l2loopback/kernel-9.9.9-arch1-1-x86_64 $d/stray.ko.zst $d/other.ko.zst /var/lib/dkms/v4l2loopback/$v/$k/x86_64/module/other.ko.zst"
@@ -164,17 +163,23 @@ for l in '/var/lib/desk-rule (a tmpfiles rule in /usr/lib/tmpfiles.d/desk.conf o
 	'/var/lib/desk-state (the StateDirectory of unit desk.service of removed package desk)' \
 	'/srv/desk-data (the owner is user desk of removed package desk)' \
 	'/etc/desk.conf.pacsave (the saved copy of /etc/desk.conf of removed package desk)' \
-	'/home/arch/.cache/desk-cache (the CacheDirectory of unit desk.service of removed package desk)' \
+	'/home/arch/.cache/desk-cache (the CacheDirectory of unit desk.service of removed package desk)'; do
+	grep -E '^ *[0-9]+  ' <<<"$out" | grep -qF -- "  $l" || fail "the audit does not offer the leftover: $l"
+done
+for l in '/home/arch/.cache/desk (the name is the same as removed package desk)' \
 	'/home/arch/.desk-tool (the name is the same as program or desktop ID desk-tool of removed package desk)' \
 	'/home/arch/.var/app/org.pacnix.Desk (the name is the same as program or desktop ID org.pacnix.Desk of removed package desk)'; do
-	grep -E '^ *[0-9]+  ' <<<"$out" | grep -qF -- "  $l" || fail "the audit does not offer the leftover: $l"
+	audit_has "$out" paths "$l" || fail "the audit must show a name match as a clue: $l"
 done
 grep -qE '^ *[0-9]+  .*/srv/pacnix' <<<"$out" && fail "the audit offers a path below a directory that an installed package owns"
 grep -qxF '  /home/arch/.local/bin/desk-tool (a link to ../../.config/dconf, which feature home claims; the name is also the same as program or desktop ID desk-tool of removed package desk)' <<<"$out" || fail "the audit does not show the clue and the removed package of ~/.local/bin/desk-tool"
 grep -qE '^ *[0-9]+  .*/\.local/bin/desk-tool' <<<"$out" && fail "the audit offers a path with a clue as a leftover"
 on $h 'rm ~/.local/bin/desk-tool'
-pacnix $h audit <<<a >/dev/null || fail "audit with the answer a failed"
-refute $h 'test -L /etc/demo-dangling || test -e /var/lib/desk-rule || test -e /var/lib/desk-state || test -e /srv/desk-data || test -e /etc/desk.conf.pacsave || test -e ~/.cache/desk-cache || test -e ~/.desk-tool' "a leftover of the removed package stays"
+numbers=$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^\// {print $1}' <<<"$out" | paste -sd,)
+pacnix $h audit <<<"$numbers" >/dev/null || fail "the audit failed to delete selected items"
+check $h 'test -f ~/.cache/desk/papers/article.pdf && test -d ~/.desk-tool' "the audit deleted personal data"
+on $h 'rm -r ~/.cache/desk ~/.desk-tool ~/.var/app/org.pacnix.Desk'
+refute $h 'test -L /etc/demo-dangling || test -e /var/lib/desk-rule || test -e /var/lib/desk-state || test -e /srv/desk-data || test -e /etc/desk.conf.pacsave || test -e ~/.cache/desk-cache' "a leftover of the removed package stays"
 grep -q 'of removed package desk' <<<"$(pacnix $h audit)" && fail "the audit shows a leftover of desk after the deletion"
 check $h '! sudo jq -e "has(\"desk\")" /var/lib/pacnix/removed.json' "the record of desk stays after its leftovers went"
 grep -q '/home/arch/.bash_history' <<<"$out" && fail "the audit lists a claimed bash file"
