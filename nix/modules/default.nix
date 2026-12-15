@@ -13,6 +13,23 @@
       internal = true;
       default = [ ];
     };
+    home.toml = lib.mkOption {
+      default = { };
+      description = "Selected settings in writable TOML files, by user and path relative to the home directory.";
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.submodule {
+        options = {
+          settings = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            description = "Set values by key. Use null to remove a key.";
+          };
+          arrayKeys = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = "Unique string field for each top-level array of tables. Other arrays are complete values.";
+          };
+        };
+      }));
+    };
     home.users = lib.mkOption {
       type = lib.types.attrsOf lib.types.deferredModule;
       default = { };

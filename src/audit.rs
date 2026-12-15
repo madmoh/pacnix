@@ -297,7 +297,7 @@ impl<'a> Evidence<'a> {
             r.users.retain(|u, n| *u != 0 && users.get(u) == Some(n) && !shared.contains(n));
             r.paths.retain(|p, _| !owned.contains(p));
         });
-        let homes: Vec<String> = homes()?.into_iter().map(|(h, _)| h).collect();
+        let homes: Vec<String> = homes(current)?.into_iter().map(|(h, _)| h).collect();
         let mut index: BTreeMap<String, BTreeSet<(Kind, String)>> = BTreeMap::new();
         let mut add = |name: &str, program: bool, what: String| forms(name, program).into_iter().for_each(|(f, k)| _ = index.entry(f).or_default().insert((k, what.clone())));
         let (mut dirs, mut files) = (BTreeMap::new(), BTreeMap::new());
@@ -814,7 +814,7 @@ const SHELL_FILES: &[&str] = &[".bashrc", ".bash_profile", ".bash_logout", ".bas
 /// as one entry for all of its content. The walk does not follow links.
 fn home(g: &Generation, evidence: &Evidence, paths: &mut Vec<Found>) -> Result<()> {
     let claims: Vec<&String> = g.m.claims.values().flat_map(|c| &c.home).collect();
-    for (dir, managed) in homes()? {
+    for (dir, managed) in homes(g)? {
         let base = globset::escape(&dir);
         let patterns: Vec<String> = claims.iter().map(|c| format!("{base}/{c}")).chain([format!("{base}/**/*.pacnix-hm-backup")]).chain(g.m.audit.ignore.iter().cloned()).collect();
         let set = globs(patterns.clone());
@@ -906,7 +906,7 @@ fn skeleton(home: &str, rel: &str) -> bool {
 
 /// The home directories of the users, with the paths of the active Home
 /// Manager files in each, relative to the home directory.
-fn homes() -> Result<Vec<(String, BTreeSet<String>)>> {
+fn homes(g: &Generation) -> Result<Vec<(String, BTreeSet<String>)>> {
     let mut list = Vec::new();
     for line in std::fs::read_to_string("/etc/passwd")?.lines() {
         let f: Vec<&str> = line.split(':').collect();
@@ -915,6 +915,9 @@ fn homes() -> Result<Vec<(String, BTreeSet<String>)>> {
             continue;
         }
         let mut managed: BTreeSet<String> = BTreeSet::new();
+        if let Some(files) = g.m.toml.get(f[0]) {
+            managed.extend(files.keys().cloned());
+        }
         if let Some(current) = crate::home::current(f[5]) {
             let files = format!("{current}/home-files");
             for e in walkdir::WalkDir::new(&files).min_depth(1).into_iter().flatten() {
@@ -943,7 +946,7 @@ impl Keep {
             files: target.m.files.keys().cloned().collect(),
             system: globs(target.m.claims.values().flat_map(|c| c.system.clone())),
             home: globs(target.m.claims.values().flat_map(|c| c.home.clone()).chain(SHELL_FILES.iter().map(|f| f.to_string()))),
-            homes: homes()?,
+            homes: homes(target)?,
         })
     }
 

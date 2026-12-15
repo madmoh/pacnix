@@ -13,6 +13,7 @@ mod files;
 mod generation;
 mod handoff;
 mod home;
+mod home_toml;
 mod notes;
 mod packages;
 mod report;

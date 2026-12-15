@@ -90,7 +90,10 @@ let
   failed = map (a: a.message) (lib.filter (a: !a.assertion) (cfg.assertions ++ lib.concatLists (lib.mapAttrsToList (user: hm: [{
     assertion = homePackages hm == [ ];
     message = "home.users.${user}: Home Manager installs these packages from Nix: ${toString (map lib.getName (homePackages hm))}. pacnix installs software only with pacman. Remove them from home.packages${lib.optionalString (packageOptions hm != [ ]) " and remove ${lib.concatStringsSep ", " (packageOptions hm)}"}, and declare them in packages.repo or packages.aur.";
-  }]) homes)));
+  }] ++ map (path: {
+    assertion = !(lib.any (f: f.enable && (f.target == path || lib.hasPrefix "${f.target}/" path || lib.hasPrefix "${path}/" f.target)) (lib.attrValues hm.config.home.file));
+    message = "home.toml.${user}.${path} conflicts with a Home Manager file. Declare each file once.";
+  }) (lib.attrNames (cfg.home.toml.${user} or { }))) homes)));
   storeName = path: lib.strings.sanitizeDerivationName (baseNameOf path);
   manifest = {
     version = 1;
@@ -132,6 +135,7 @@ let
     # The claim patterns of the pacnix modules: the audit shows only the patterns of the configuration that match no path.
     audit.builtin = lib.unique (lib.concatMap (d: lib.optionals (lib.hasPrefix (toString ./modules) d.file) (lib.concatMap (c: c.system or [ ] ++ c.home or [ ]) (lib.attrValues d.value))) eval.options.claims.definitionsWithLocations);
     warnings = cfg.warnings ++ lib.concatLists (lib.mapAttrsToList (user: hm: map (w: "home.users.${user}: ${w}") hm.config.warnings) homes);
+    toml = cfg.home.toml;
     home = lib.mapAttrs (user: hm: {
       directory = hm.config.home.homeDirectory;
       drv = builtins.unsafeDiscardStringContext hm.activationPackage.drvPath;

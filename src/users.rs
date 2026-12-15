@@ -33,7 +33,7 @@ impl Plan {
 }
 
 /// The fields of a line of /etc/passwd or /etc/group, from getent.
-fn entry(db: &str, name: &str) -> Option<Vec<String>> {
+pub fn entry(db: &str, name: &str) -> Option<Vec<String>> {
     let out = cmd("getent", &[db, name]).output().ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().split(':').map(String::from).collect())
 }

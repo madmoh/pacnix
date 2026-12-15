@@ -20,6 +20,7 @@ pub struct Manifest {
     pub claims: BTreeMap<String, Claim>,
     pub audit: AuditSpec,
     pub home: BTreeMap<String, Home>,
+    pub toml: BTreeMap<String, BTreeMap<String, crate::home_toml::Spec>>,
     pub users: Accounts,
     pub mounts: BTreeMap<String, String>,
     pub boot: BootSpec,

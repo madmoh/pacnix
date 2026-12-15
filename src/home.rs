@@ -8,6 +8,7 @@ const BACKUP: &str = "pacnix-hm-backup";
 
 #[derive(Default)]
 pub struct Plan {
+    toml: Vec<crate::home_toml::Change>,
     activate: Vec<(String, String)>,
     /// Home files in the way of the home configuration: true when the original is kept already.
     replace: Vec<(String, bool)>,
@@ -113,6 +114,7 @@ pub fn plan(g: &Generation) -> Result<Plan> {
         }
         plan.activate.push((user.clone(), out));
     }
+    plan.toml = crate::home_toml::plan(g, &mut plan.lines)?;
     Ok(plan)
 }
 
@@ -123,6 +125,9 @@ pub fn plan(g: &Generation) -> Result<Plan> {
 /// profile of the home configuration, the profile of its packages and the GC
 /// roots. The activation reads the store only, thus no nix-daemon is necessary.
 pub fn apply(g: &Generation, plan: &Plan) -> Result<()> {
+    for change in &plan.toml {
+        change.apply()?;
+    }
     for (path, kept) in &plan.replace {
         let path = Path::new(path);
         if *kept { std::fs::remove_file(path) } else { std::fs::rename(path, backup(path)) }.with_context(|| format!("replace {}", path.display()))?;
