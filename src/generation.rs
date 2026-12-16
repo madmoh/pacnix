@@ -38,6 +38,8 @@ pub struct InstallStep {
     pub check: Option<NoteCheck>,
     pub after: Vec<String>,
     pub action: Option<Vec<String>>,
+    #[serde(default, rename = "actionAsRoot")]
+    pub action_as_root: bool,
 }
 
 /// A command that tells if a setup step is done.

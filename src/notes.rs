@@ -47,7 +47,7 @@ pub fn apply(target: &Generation) -> Result<Vec<String>> {
         }
         let check = || {
             report::step(&format!("checking setup step {name}"));
-            let status = run(&spec.user, &spec.command, "check", CHECK_LIMIT).and_then(|code| match code {
+            let status = run(Some(&spec.user), &spec.command, "check", CHECK_LIMIT).and_then(|code| match code {
                 0 => Ok(Check::Complete),
                 1 => Ok(Check::Incomplete),
                 code if spec.reboot_exit_status == Some(code) => Ok(Check::Reboot),
@@ -67,7 +67,8 @@ pub fn apply(target: &Generation) -> Result<Vec<String>> {
             (Ok(Check::Incomplete), Some(action)) => {
                 let label = format!("Setup action {name}");
                 report::progress(&label);
-                let result = run(&spec.user, action, "action", ACTION_LIMIT);
+                let user = (!note.action_as_root).then_some(spec.user.as_str());
+                let result = run(user, action, "action", ACTION_LIMIT);
                 report::check()?;
                 let status = match result {
                     Ok(0) => {
@@ -118,8 +119,9 @@ fn group(gid: libc::gid_t) -> String {
     }
 }
 
-/// Runs a setup command as its user, with a clean environment and a time limit.
-fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<i32, String> {
+/// Only an explicit root action omits the unprivileged account.
+fn run(account: Option<&str>, command: &[String], kind: &str, limit: u32) -> Result<i32, String> {
+    let user = account.unwrap_or("root");
     let missing = || format!("the user {user} does not exist");
     let name = CString::new(user).map_err(|_| missing())?;
     let pw = unsafe { libc::getpwnam(name.as_ptr()) };
@@ -127,7 +129,7 @@ fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<i32, St
         return Err(missing());
     }
     let (uid, gid, home) = unsafe { ((*pw).pw_uid, (*pw).pw_gid, CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()) };
-    if uid == 0 {
+    if uid == 0 && account.is_some() {
         return Err(format!("the user {user} has the UID 0, and a {kind} does not run as root"));
     }
     let program = command.first().filter(|p| Path::new(p).is_absolute()).ok_or("give a program with an absolute path")?;
@@ -149,7 +151,7 @@ fn run(user: &str, command: &[String], kind: &str, limit: u32) -> Result<i32, St
     cmd.env_clear().envs([("HOME", home.as_str()), ("USER", user), ("LOGNAME", user), ("PATH", "/usr/local/bin:/usr/bin")]);
     // The services of a session of the user, when the user has one.
     let runtime = format!("/run/user/{uid}");
-    if Path::new(&runtime).is_dir() {
+    if uid != 0 && Path::new(&runtime).is_dir() {
         cmd.env("XDG_RUNTIME_DIR", &runtime);
         if Path::new(&runtime).join("bus").exists() {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"));

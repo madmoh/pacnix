@@ -22,7 +22,12 @@ in
         action = mkOption {
           type = types.nullOr (types.listOf types.str);
           default = null;
-          description = "An absolute program path and arguments. Apply runs the action as check.user when the check exits with status 1. The action has no input and must finish within 120 seconds.";
+          description = "An absolute program path and arguments. Apply runs the action as check.user by default when the check exits with status 1. The action has no input and must finish within 120 seconds.";
+        };
+        actionAsRoot = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Run the action as root with the privileges of apply. The check still runs as check.user.";
         };
         check = mkOption {
           default = null;
@@ -43,6 +48,7 @@ in
     });
   };
   config.assertions = lib.concatLists (lib.mapAttrsToList (name: n: [
+    { assertion = !n.actionAsRoot || n.action != null; message = "installNotes.${name}.actionAsRoot: give an action to run as root"; }
     { assertion = if n.action == null then n.message != null && lib.trim n.message != "" else n.message == null; message = "installNotes.${name}.message: give a message for a manual step only"; }
   ] ++ lib.optionals (n.action != null) [
     { assertion = n.check != null; message = "installNotes.${name}.action: give a check for the action"; }

@@ -114,7 +114,8 @@ for l in 'missing: the check gave no result: /usr/local/bin/missing is not an ex
 	has "$out" "$l" || { echo "$out"; fail "the summary does not show: $l"; }
 done
 grep -q 'Enroll the probe' <<<"$out" && fail "the note of a removed declaration shows"
-for bad in 'installNotes.bad.message = " ";' 'installNotes.bad = { message = "a"; check = { user = "nobody"; command = [ ]; }; };' \
+for bad in 'installNotes.bad = { message = "Manual."; actionAsRoot = true; };' \
+	'installNotes.bad.message = " ";' 'installNotes.bad = { message = "a"; check = { user = "nobody"; command = [ ]; }; };' \
 	'installNotes.bad = { message = "a"; check = { user = "root"; command = [ "/usr/bin/true" ]; }; };'; do
 	scenario $h "{ $bad }"
 	out=$(plan $h) && fail "plan accepted: $bad"
@@ -154,7 +155,13 @@ setup=$(cat <<'EOF'
     RemainAfterExit=yes
     ExecStart=/usr/bin/true
   '';
+  installNotes.system = {
+    check = { user = "arch"; command = [ "/usr/bin/sh" "-c" "test $(id -u) != 0 || exit 2; test -f /etc/setup-system" ]; };
+    actionAsRoot = true;
+    action = [ "/usr/bin/sh" "-c" "test -z \"$DBUS_SESSION_BUS_ADDRESS$XDG_RUNTIME_DIR\" && id -un > /etc/setup-system" ];
+  };
   installNotes.start = {
+    after = [ "system" ];
     check = {
       user = "arch";
       command = [ "/usr/bin/sh" "-c" "systemctl --user is-active --quiet setup-demo.service; case $? in 0) exit 0;; 3|4) exit 1;; *) exit 2;; esac" ];
@@ -179,8 +186,9 @@ EOF
 scenario "$h" "$setup"
 plan "$h" >/dev/null || fail "plan rejected the setup"
 pacnix "$h" audit >/dev/null
-refute "$h" 'test -e /var/tmp/setup-done || systemctl --user is-active --quiet setup-demo.service' "plan or audit ran a setup action"
+refute "$h" 'test -e /etc/setup-system || test -e /var/tmp/setup-done || systemctl --user is-active --quiet setup-demo.service' "plan or audit ran a setup action"
 out=$(apply "$h" --no-upgrade) || { echo "$out"; fail "the start action failed"; }
+check "$h" 'grep -qx root /etc/setup-system' "the privileged action did not run as root"
 check "$h" 'systemctl --user is-active --quiet setup-demo.service' "the setup service did not start"
 grep -qx '  login: Complete the login.' <<<"$out" || { echo "$out"; fail "the manual step did not appear after the action"; }
 refute "$h" 'test -e /var/tmp/setup-done' "the final action ran before the login"
