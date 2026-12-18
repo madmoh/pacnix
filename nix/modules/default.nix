@@ -20,7 +20,7 @@
         options = {
           settings = lib.mkOption {
             type = lib.types.attrsOf lib.types.anything;
-            description = "Set values by key. Use null to remove a key. Use pacnix.lib.tomlDefault value to set a missing field. Apply keeps existing values and tables intact.";
+            description = "Set values by key. Use null to remove a key. Use pacnix.lib.tomlDefault value to set a missing field. Apply keeps the other values, the comments and the layout. Without the declaration, a value that pacnix set goes back to the value from before pacnix, or goes away.";
           };
           arrayKeys = lib.mkOption {
             type = lib.types.attrsOf lib.types.str;

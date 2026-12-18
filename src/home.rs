@@ -14,6 +14,8 @@ pub struct Plan {
     replace: Vec<(String, bool)>,
     /// Home files without a declaration that get their original back.
     originals: Vec<String>,
+    /// Home files without a declaration that changed after the last apply: Home Manager keeps them.
+    keep: Vec<String>,
     /// The plan lines of the home files that the activation creates, changes and deletes.
     lines: [Lines; 3],
     /// The number of created or changed files of each user that an empty home configuration also has.
@@ -21,14 +23,15 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The plan lines: activations, and created, changed, deleted and restored home files.
-    pub fn print(&self, l: [&mut Lines; 5]) {
-        let [activate, created, changed, deleted, restored] = l;
+    /// The plan lines: activations, and created, changed, deleted, restored and kept home files.
+    pub fn print(&self, l: [&mut Lines; 6]) {
+        let [activate, created, changed, deleted, restored, kept] = l;
         activate.extend(self.activate.iter().map(|(u, _)| (u.clone(), self.step(u, "Activate"))));
         created.extend(self.lines[0].iter().cloned());
         changed.extend(self.lines[1].iter().cloned());
         deleted.extend(self.lines[2].iter().cloned());
         restored.extend(self.originals.iter().map(|p| (p.clone(), format!("Restoring the original of home file {p}"))));
+        kept.extend(self.keep.iter().map(|p| (p.clone(), format!("Keeping home file {p} (it changed after the last apply)"))));
     }
 
     /// The activation step, with the number of Home Manager support files that it creates or changes.
@@ -106,7 +109,11 @@ pub fn plan(g: &Generation) -> Result<Plan> {
             if new.contains(&rel) {
                 continue;
             }
-            if backup(&path).symlink_metadata().is_ok() {
+            // Home Manager removes only its own links. The original of a file that changed stays for the audit.
+            let linked = std::fs::read_link(&path).is_ok_and(|t| t.to_string_lossy().contains("-home-manager-files/"));
+            if path.symlink_metadata().is_ok() && !linked {
+                plan.keep.push(path.display().to_string());
+            } else if backup(&path).symlink_metadata().is_ok() {
                 plan.originals.push(path.display().to_string());
             } else if path.symlink_metadata().is_ok() {
                 plan.lines[2].push((path.display().to_string(), format!("Deleting home file {} (the home configuration created it)", path.display())));

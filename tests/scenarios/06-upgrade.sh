@@ -36,7 +36,8 @@ on old 'echo "# local change" | sudo tee -a /etc/makepkg.conf >/dev/null'
 step "switch to the mirrors of the other VMs and upgrade"
 servers=$(for m in $("$vm" mirror); do printf 'Server = %s/$repo/os/$arch\\n' "$m"; done)
 scenario old "{ files.\"/etc/pacman.d/mirrorlist\".text = \"$servers\"; features.overrides.enable = true; }"
-apply old >/dev/null || fail "apply of the mirrors failed"
+# The declared mirrors apply from the start of an apply: --no-upgrade keeps the upgrade for apply --no-config.
+apply old --no-upgrade >/dev/null || fail "apply of the mirrors failed"
 # --no-config upgrades with the active generation: a later edit of the flake waits for the next apply.
 generation=$(on old 'readlink /nix/var/nix/profiles/pacnix')
 scenario old "{ files.\"/etc/pacman.d/mirrorlist\".text = \"$servers\"; features.overrides.enable = true; files.\"/etc/pending\".text = \"x\"; }"

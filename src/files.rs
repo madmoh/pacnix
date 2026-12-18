@@ -16,6 +16,8 @@ pub struct Plan {
     pacnew: Vec<String>,
     adopt: Vec<String>,
     originals: Vec<String>,
+    /// Files without a declaration that changed after the last apply: they stay, and their original goes.
+    keep: Vec<String>,
     triggers: BTreeMap<String, Trigger>,
     stale: std::collections::BTreeSet<std::path::PathBuf>,
 }
@@ -25,9 +27,9 @@ impl Plan {
         self.delete.iter().chain(&self.originals).cloned().chain(self.restore.iter().map(|r| r.0.clone())).collect()
     }
 
-    /// The plan lines: created, changed, deleted and restored files.
-    pub fn print(&self, l: [&mut crate::generation::Lines; 4]) {
-        let [created, changed, deleted, restored] = l;
+    /// The plan lines: created, changed, deleted, restored and kept files.
+    pub fn print(&self, l: [&mut crate::generation::Lines; 5]) {
+        let [created, changed, deleted, restored, kept] = l;
         for (p, why) in &self.write {
             match why.strip_prefix("create") {
                 Some(value) => created.push((p.clone(), format!("Creating file {p}{value}"))),
@@ -38,6 +40,7 @@ impl Plan {
         deleted.extend(self.pacnew.iter().map(|p| (format!("{p}.pacnew"), format!("Deleting file {p}.pacnew (the declared content replaces it)"))));
         restored.extend(self.originals.iter().map(|p| (p.clone(), format!("Restoring file {p} (the original from before pacnix)"))));
         restored.extend(self.restore.iter().map(|(p, pkg)| (p.clone(), format!("Restoring file {p} (the file of package {pkg})"))));
+        kept.extend(self.keep.iter().map(|p| (p.clone(), format!("Keeping file {p} (it changed after the last apply)"))));
     }
 }
 
@@ -180,6 +183,11 @@ pub fn plan(_ctx: &Ctx, g: &Generation, ledger: &[Generation]) -> Result<Plan> {
         plan.write.push((path.clone(), why));
     }
     for path in dropped {
+        // A file that changed after the last apply is no longer what pacnix wrote: it stays.
+        if previous.and_then(|f| f.get(path)).is_some_and(|spec| !matches(path, spec)) {
+            plan.keep.push(path.clone());
+            continue;
+        }
         if original(path).symlink_metadata().is_ok() {
             plan.originals.push(path.clone());
             continue;
@@ -328,9 +336,9 @@ pub fn apply(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<Vec<String>> {
     let mut changed = Vec::new();
     let changing = changes(plan);
     // The step shows the lines of the plan.
-    let mut lines: [crate::generation::Lines; 4] = Default::default();
-    let [a, b, c, d] = &mut lines;
-    plan.print([a, b, c, d]);
+    let mut lines: [crate::generation::Lines; 5] = Default::default();
+    let [a, b, c, d, e] = &mut lines;
+    plan.print([a, b, c, d, e]);
     let lines = lines.concat();
     if !lines.is_empty() {
         report::progress(&format!("Changing {}:", crate::count(lines.len(), "file")));
@@ -373,6 +381,13 @@ pub fn apply(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<Vec<String>> {
         std::fs::remove_file(&keep)?;
         prune_dirs(&keep.display().to_string());
         changed.push(path.clone());
+    }
+    for path in &plan.keep {
+        let keep = original(path);
+        if keep.symlink_metadata().is_ok() {
+            std::fs::remove_file(&keep)?;
+            prune_dirs(&keep.display().to_string());
+        }
     }
     for path in &plan.delete {
         std::fs::remove_file(path).with_context(|| format!("delete {path}"))?;

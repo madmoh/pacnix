@@ -37,8 +37,12 @@ apply $h >/dev/null || fail "apply failed"
 check $h 'grep -qx "theme = dark" ~/.config/demo/settings.conf && test "$(cat ~/.config/demo/settings.conf.pacnix-hm-backup)" = mine' "the changed dotfile is not replaced, or the original changed"
 step "the editor rewrites its settings, then the configuration changes"
 on $h 'f=~/.config/Code/User/settings.json; jq ".\"editor.tabSize\" = 8 | .\"editor.fontSize\" = 20" $f > $f.new && mv $f.new $f'
+on $h 'f=~/.config/demo/notes.txt; rm $f && echo mine >$f'
 scenario $h '{ features.home.enable = true; features.home.extra = false; }'
+out=$(plan $h)
+has "$out" 'Keeping home file /home/arch/.config/demo/notes.txt (it changed after the last apply)' || { echo "$out"; fail "the plan does not keep the changed dotfile"; }
 apply $h || fail "apply failed"
+check $h 'test "$(cat ~/.config/demo/notes.txt)" = mine' "the changed dotfile did not stay"
 check $h 'test "$(jq -r ".\"editor.tabSize\"" ~/.config/Code/User/settings.json)" = 2' "the declared editor key is not restored"
 check $h 'test "$(jq -r ".\"editor.fontSize\"" ~/.config/Code/User/settings.json)" = 20' "the key of the editor is lost"
 check $h 'test "$(cat ~/.config/demo/settings.conf)" = mine && test ! -e ~/.config/demo/settings.conf.pacnix-hm-backup' "the original dotfile is not back"

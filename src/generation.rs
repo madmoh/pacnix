@@ -368,6 +368,7 @@ impl Plan {
             ("file", "changed"),
             ("file", "deleted"),
             ("file", "restored"),
+            ("file", "kept"),
             ("trigger", "run"),
             ("unit", "changed"),
             ("home configuration", "activated"),
@@ -375,17 +376,18 @@ impl Plan {
             ("home file", "changed"),
             ("home file", "deleted"),
             ("home file", "restored"),
+            ("home file", "kept"),
             ("Secure Boot step", ""),
             ("removed feature", ""),
         ];
         let mut s: Vec<((&'static str, &'static str), Lines)> = kinds.map(|k| (k, Vec::new())).into();
-        let [packages, marks, users, created, changed, deleted, restored, triggers, units, activate, home_created, home_changed, home_deleted, home_restored, secure, data] = &mut s[..] else { unreachable!() };
+        let [packages, marks, users, created, changed, deleted, restored, kept, triggers, units, activate, home_created, home_changed, home_deleted, home_restored, home_kept, secure, data] = &mut s[..] else { unreachable!() };
         self.packages.print(&mut packages.1, &mut marks.1);
         self.users.print(&mut users.1);
-        self.files.print([&mut created.1, &mut changed.1, &mut deleted.1, &mut restored.1]);
+        self.files.print([&mut created.1, &mut changed.1, &mut deleted.1, &mut restored.1, &mut kept.1]);
         files::print_triggers(&self.files, &mut triggers.1, &mut units.1);
         self.units.print(&mut units.1);
-        self.home.print([&mut activate.1, &mut home_created.1, &mut home_changed.1, &mut home_deleted.1, &mut home_restored.1]);
+        self.home.print([&mut activate.1, &mut home_created.1, &mut home_changed.1, &mut home_deleted.1, &mut home_restored.1, &mut home_kept.1]);
         self.secure.print(&mut secure.1);
         data.1.extend(self.data.iter().map(|(f, paths)| (f.clone(), format!("Keep the data of removed feature {f} for pacnix audit: {}", paths.join(", ")))));
         s

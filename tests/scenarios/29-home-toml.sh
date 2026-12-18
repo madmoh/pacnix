@@ -72,6 +72,8 @@ empty_plan "$h"
 apply "$h" --no-upgrade
 [[ $stamp == "$(on "$h" "stat -c '%i %y' defaults.toml")" ]] || fail "rewrote defaults"
 scenario "$h" ''
+out=$(plan "$h")
+has "$out" 'Changing TOML file /home/arch/defaults.toml (removing the settings that pacnix made)' || fail "wrong release notice"
 apply "$h" --no-upgrade
 on "$h" 'python -' <<'PY'
 import pathlib, tomllib
@@ -85,8 +87,9 @@ PY
 step "adopt selected fields and append rows"
 file=.config/demo/profiles.toml
 on "$h" "mkdir -p .config/demo && cat >$file" <<'TOML'
+# The accounts of the demo.
 [[accounts]]
-email = "extra"
+email = "extra" # first
 [[accounts]]
 email = "b"
 name = "Original"
@@ -126,6 +129,7 @@ assert [r["email"] for r in a] == ["extra", "b", "a", "d", "c"]
 assert a[1] == dict(email="b", name="Second", options=dict(enabled=True), signatures=[dict(text="keep")])
 assert read(".config/prefs/settings.toml") == dict(privacy=dict(remote=False), sizes=[1, 2, 2.5])
 PY
+check "$h" "grep -qx '# The accounts of the demo.' $file && grep -qx 'email = \"extra\" # first' $file" "lost the comments"
 on "$h" "touch .config/demo/unmanaged"
 out=$(pacnix "$h" audit </dev/null)
 audit_has "$out" paths /home/arch/.config/demo/unmanaged || fail "audit missed a sibling"
@@ -142,11 +146,21 @@ apply "$h" --no-upgrade
 [[ $stamp == "$(on "$h" "stat -c '%i %y' $file")" ]] || fail "a no-op rewrote the file"
 step "remove one field and then release the files"
 scenario "$h" "${config/link = null;/}"
+out=$(plan "$h")
+has "$out" "Changing TOML file /home/arch/$file (restoring the original settings)" || fail "missing restore notice"
 apply "$h" --no-upgrade
 check "$h" "grep -q previous $file" "missing original field"
 on "$h" "sed -i s/First/Edited/ $file"
-scenario "$h" ''
+scenario "$h" '{ home.toml.arch."hylki.toml".settings.read_mark = "delay"; }'
+out=$(plan "$h")
+has "$out" "Changing TOML file /home/arch/$file (restoring the original settings)" || fail "missing release notice"
 apply "$h" --no-upgrade
+on "$h" "echo 'theme = \"dark\"' >>hylki.toml"
+scenario "$h" ''
+out=$(plan "$h")
+has "$out" 'Changing TOML file /home/arch/hylki.toml (removing the settings that pacnix made)' || fail "wrong release notice"
+apply "$h" --no-upgrade
+check "$h" "test \"\$(cat hylki.toml)\" = 'theme = \"dark\"'" "the application default did not return"
 on "$h" 'python -' <<'PY'
 import pathlib, tomllib
 a = tomllib.loads(pathlib.Path(".config/demo/profiles.toml").read_text())["accounts"]
