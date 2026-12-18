@@ -11,7 +11,7 @@ in
     extra = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Add the dotfile, the clock-format dconf key and the hello user unit.";
+      description = "Add the dotfiles, the clock-format dconf key and the hello user unit.";
     };
   };
   config = lib.mkIf cfg.enable {
@@ -19,6 +19,7 @@ in
     claims.home.home = [ ".config/Code" ".config/dconf" ];
     home.users.${config.user} = { lib, ... }: {
       home.file.".config/demo/settings.conf" = lib.mkIf cfg.extra { text = "theme = dark\n"; };
+      home.file.".config/demo/notes.txt" = lib.mkIf cfg.extra { text = "notes\n"; };
       home.activation.failTest = lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] ''
         if [ -e "$HOME/.fail-activation" ]; then echo "the test stops the activation"; exit 1; fi
       '';

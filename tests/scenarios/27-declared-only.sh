@@ -6,8 +6,9 @@
 # declaration goes, the package that pacnix installed goes, and the other
 # packages and the orphan of before stay. A declared package that the user
 # installed before stays when its declaration goes. A declared unit that pacnix
-# enabled goes back to its vendor preset when its declaration goes; a declared
-# unit that was enabled before stays enabled; the other units stay.
+# enabled or disabled gets its state from before pacnix when its declaration
+# goes, unless the user changed it after the apply; a declared unit that was
+# enabled before stays enabled; the other units stay.
 source "$(dirname "$0")/../lib.sh"
 fresh $h "$cache/base-20261101.620452.qcow2"
 on $h 'sudo pacman -S --noconfirm tree >/dev/null 2>&1 && sudo pacman -S --noconfirm --asdeps lsof >/dev/null 2>&1 && sudo touch /var/tmp/marker' || fail "the changes by hand failed"
@@ -46,7 +47,7 @@ empty_plan $h
 apply $h --no-upgrade >/dev/null || fail "apply failed"
 check $h 'pacman -Qqe tree' "the package that the user installed is not explicitly installed"
 
-step "a declared unit goes back to its vendor preset when its declaration goes"
+step "a declared unit that pacnix enabled is disabled again when its declaration goes"
 with 'units.enable = [ "fstrim.timer" ];'
 out=$(plan $h)
 [[ $(changes "$out") == "Enable and start unit fstrim.timer" ]] || { echo "$out"; fail "the plan has more than the declared unit"; }
@@ -54,10 +55,32 @@ apply $h --no-upgrade >/dev/null || fail "apply failed"
 check $h 'systemctl is-enabled fstrim.timer' "the declared unit is not enabled"
 scenario $h "$host"
 out=$(plan $h)
-[[ $(changes "$out") == "Disable and stop unit fstrim.timer" ]] || { echo "$out"; fail "the plan does not give the unit back to its vendor preset"; }
+[[ $(changes "$out") == "Disable and stop unit fstrim.timer (the state before pacnix)" ]] || { echo "$out"; fail "the plan does not give the unit its earlier state"; }
 apply $h --no-upgrade >/dev/null || fail "apply failed"
 [[ $before == "$(on $h "$state")" ]] || { diff <(echo "$before") <(on $h "$state"); fail "the unit changes changed what the configuration did not declare"; }
 empty_plan $h
+
+step "a unit that the user enabled before is enabled again when its disable declaration goes"
+on $h 'sudo systemctl enable --now fstrim.timer' >/dev/null 2>&1 || fail "the enable by hand failed"
+with 'units.disable = [ "fstrim.timer" ];'
+apply $h --no-upgrade >/dev/null || fail "apply failed"
+refute $h 'systemctl is-enabled fstrim.timer' "the declared unit is not disabled"
+scenario $h "$host"
+out=$(plan $h)
+[[ $(changes "$out") == "Enable and start unit fstrim.timer (the state before pacnix)" ]] || { echo "$out"; fail "the plan does not give the unit its earlier state"; }
+apply $h --no-upgrade >/dev/null || fail "apply failed"
+check $h 'systemctl is-enabled fstrim.timer && systemctl is-active fstrim.timer' "the unit did not get its earlier state"
+empty_plan $h
+
+step "a unit that the user changed after the apply stays as it is when its declaration goes"
+with 'units.disable = [ "fstrim.timer" ];'
+apply $h --no-upgrade >/dev/null || fail "apply failed"
+on $h 'sudo systemctl enable fstrim.timer' >/dev/null 2>&1 || fail "the enable by hand failed"
+scenario $h "$host"
+empty_plan $h
+apply $h --no-upgrade >/dev/null || fail "apply failed"
+check $h 'systemctl is-enabled fstrim.timer' "the change of the user did not stay"
+on $h 'sudo systemctl disable --now fstrim.timer' >/dev/null 2>&1 || fail "the disable by hand failed"
 
 step "a declared unit that was enabled before stays enabled when its declaration goes"
 with 'units.enable = [ "sshd.service" ];'

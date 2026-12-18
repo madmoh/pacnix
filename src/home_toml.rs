@@ -49,7 +49,14 @@ impl Field {
     }
 }
 
-fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTreeMap<String, String>) -> Result<Tree> {
+// What an apply does with the original values, for the plan line.
+#[derive(Default)]
+struct Notes {
+    kept: bool,
+    restored: bool,
+}
+
+fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTreeMap<String, String>, notes: &mut Notes) -> Result<Tree> {
     let mut next = Tree {
         created: old.created,
         ..Tree::default()
@@ -76,7 +83,7 @@ fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTre
             }
             None
         } else if keys.contains_key(&name) || matches!(prior, Some(Field::Rows { .. })) {
-            rows(&mut value, prior, want, keys.get(&name))?
+            rows(&mut value, prior, want, keys.get(&name), notes)?
         } else if want.is_some_and(Json::is_object) || matches!(prior, Some(Field::Table(_))) {
             let previous = match prior {
                 Some(Field::Table(t)) => t,
@@ -99,7 +106,7 @@ fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTre
                 Some(j) => j.as_object().context("Remove the table declaration before changing its type.")?,
                 None => &empty,
             };
-            let tree = merge(t, previous, desired, &BTreeMap::new())?;
+            let tree = merge(t, previous, desired, &BTreeMap::new(), notes)?;
             if !tree.created || !t.is_empty() {
                 value = Some(sub);
             }
@@ -110,13 +117,15 @@ fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTre
                 Some(Field::Leaf { original, applied }) => {
                     if want.is_none() && current == applied {
                         value = original.as_deref().map(str::parse).transpose()?;
+                        notes.restored |= value.is_some();
                     }
                     original
                 }
-                _ => current,
+                _ => current.clone(),
             };
             if let Some(j) = want {
                 value = if j.is_null() { None } else { Some(Value::deserialize(j)?) };
+                notes.kept |= original.is_some() && original == current && current != value.as_ref().map(ToString::to_string);
                 Some(Field::Leaf {
                     original,
                     applied: value.as_ref().map(ToString::to_string),
@@ -135,7 +144,7 @@ fn merge(table: &mut Table, old: Tree, settings: &Map<String, Json>, keys: &BTre
     Ok(next)
 }
 
-fn rows(value: &mut Option<Value>, prior: Option<Field>, want: Option<&Json>, key: Option<&String>) -> Result<Option<Field>> {
+fn rows(value: &mut Option<Value>, prior: Option<Field>, want: Option<&Json>, key: Option<&String>, notes: &mut Notes) -> Result<Option<Field>> {
     let (key, created, mut old) = match prior {
         Some(Field::Rows { key: k, created, rows }) if want.is_none() || key == Some(&k) => (k, created, rows),
         None => (key.unwrap().clone(), value.is_none(), BTreeMap::new()),
@@ -184,7 +193,7 @@ fn rows(value: &mut Option<Value>, prior: Option<Field>, want: Option<&Json>, ke
             created: index.is_none(),
             ..Tree::default()
         });
-        let tree = merge(list[i].as_table_mut().unwrap(), previous, &fields, &BTreeMap::new())?;
+        let tree = merge(list[i].as_table_mut().unwrap(), previous, &fields, &BTreeMap::new(), notes)?;
         next.insert(id.to_owned(), tree);
     }
     let mut remove = Vec::new();
@@ -192,7 +201,7 @@ fn rows(value: &mut Option<Value>, prior: Option<Field>, want: Option<&Json>, ke
         let Some(&i) = indices.get(&id) else { continue };
         let t = list[i].as_table_mut().unwrap();
         let created = tree.created;
-        merge(t, tree, &Map::new(), &BTreeMap::new())?;
+        merge(t, tree, &Map::new(), &BTreeMap::new(), notes)?;
         // Keep the identity of any row that still contains application data.
         if created && t.len() == 1 {
             remove.push(i);
@@ -206,6 +215,70 @@ fn rows(value: &mut Option<Value>, prior: Option<Field>, want: Option<&Json>, ke
         *value = None;
     }
     Ok(want.map(|_| Field::Rows { key, created, rows: next }))
+}
+
+// The text of one item, as a plain value, and the reverse.
+fn plain(item: &toml_edit::Item) -> Option<Value> {
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert("x", item.clone());
+    doc.to_string().parse::<Table>().ok()?.remove("x")
+}
+
+fn item(value: &Value) -> Option<toml_edit::Item> {
+    let text = toml::to_string(&Table::from_iter([("x".to_owned(), value.clone())])).ok()?;
+    text.parse::<toml_edit::DocumentMut>().ok()?.remove("x")
+}
+
+// Whether two rows of an array of tables share a field, thus are the same row.
+fn same(a: &dyn toml_edit::TableLike, b: &Table) -> bool {
+    a.iter().any(|(k, v)| b.get(k).is_some_and(|w| plain(v).as_ref() == Some(w)))
+}
+
+// Changes only the items that differ, so that comments and the layout of the others stay.
+fn sync(doc: &mut dyn toml_edit::TableLike, want: &Table) -> Option<()> {
+    let gone: Vec<String> = doc.iter().map(|(k, _)| k.to_owned()).filter(|k| !want.contains_key(k)).collect();
+    gone.iter().for_each(|k| drop(doc.remove(k)));
+    for (key, value) in want {
+        let Some(old) = doc.get_mut(key) else {
+            doc.insert(key, item(value)?);
+            continue;
+        };
+        if plain(old).as_ref() == Some(value) {
+            continue;
+        }
+        match (old, value) {
+            (old, Value::Table(t)) if old.is_table_like() => sync(old.as_table_like_mut()?, t)?,
+            (toml_edit::Item::ArrayOfTables(rows), Value::Array(list)) if list.iter().all(Value::is_table) => {
+                let mut kept = toml_edit::ArrayOfTables::new();
+                let mut next = list.iter().filter_map(Value::as_table).peekable();
+                let total = rows.len();
+                for (i, mut row) in std::mem::take(rows).into_iter().enumerate() {
+                    let Some(w) = next.peek() else { break };
+                    if same(&row, w) || total - i <= list.len() - kept.len() {
+                        sync(&mut row, w)?;
+                        kept.push(row);
+                        next.next();
+                    }
+                }
+                for w in next {
+                    let mut row = toml_edit::Table::new();
+                    sync(&mut row, w)?;
+                    kept.push(row);
+                }
+                *rows = kept;
+            }
+            (old, value) => *old = item(value)?,
+        }
+    }
+    Some(())
+}
+
+// The file with the new settings and with the comments and layout of the text, if it agrees.
+fn edit(text: &str, table: &Table) -> Option<String> {
+    let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    sync(doc.as_table_mut(), table)?;
+    let output = doc.to_string();
+    (output.parse::<Table>().ok().as_ref() == Some(table)).then_some(output)
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -336,7 +409,7 @@ impl Record {
 }
 
 impl Change {
-    fn reconcile(&self, write: bool) -> Result<Option<usize>> {
+    fn reconcile(&self, write: bool) -> Result<Option<(usize, &'static str)>> {
         let mut target = self.record.target.clone();
         if write && self.spec.is_some() {
             let current = account(&target.user, &target.relative)?.context("The user is missing.")?;
@@ -369,10 +442,11 @@ impl Change {
             created: text.is_none(),
             ..Tree::default()
         });
+        let mut notes = Notes::default();
         let tree = if text.is_none() && self.spec.is_none() {
             Tree::default()
         } else {
-            merge(&mut table, prior, &spec.settings, &spec.array_keys)?
+            merge(&mut table, prior, &spec.settings, &spec.array_keys, &mut notes)?
         };
         let output = toml::to_string(&table)?;
         let delete = tree.created && table.is_empty();
@@ -383,6 +457,13 @@ impl Change {
             Some((_, mode)) if output != original || (self.spec.is_some() && *mode != 0o600) => Some(1),
             _ => None,
         };
+        let note = match (action, self.spec.is_some()) {
+            (Some(1), _) if notes.restored => " (restoring the original settings)",
+            (Some(1), true) if notes.kept => " (pacnix keeps the original settings)",
+            (Some(1), false) => " (removing the settings that pacnix made)",
+            _ => "",
+        };
+        let action = action.map(|i| (i, note));
         if !write {
             return Ok(action);
         }
@@ -398,7 +479,7 @@ impl Change {
             let mut file = None;
             let mut hash = None;
             if !delete {
-                let output = if original == output { text.unwrap_or("").to_owned() } else { output };
+                let output = if original == output { text.unwrap_or("").to_owned() } else { edit(text.unwrap_or(""), &table).unwrap_or(output) };
                 let mut tmp = NamedTempFile::new_in(pinned(&dir))?;
                 tmp.as_file().set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
                 tmp.write_all(output.as_bytes())?;
@@ -491,13 +572,8 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
         }
     }
     for (path, change) in &changes {
-        if let Some(i) = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))? {
+        if let Some((i, note)) = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))? {
             let verb = ["Creating", "Changing", "Deleting"][i];
-            let note = match (i, &change.spec) {
-                (1, Some(_)) => " (pacnix keeps the original settings)",
-                (1, None) => " (restoring the original settings)",
-                _ => "",
-            };
             lines[i].push((path.clone(), format!("{verb} TOML file {path}{note}")));
         }
     }

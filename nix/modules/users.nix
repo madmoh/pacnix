@@ -5,7 +5,7 @@ in
 {
   options.users.users = mkOption {
     default = { };
-    description = "User accounts, by name. pacnix creates a missing account with useradd and sets the declared shell, groups and description of each account with usermod. When the declaration of an account that pacnix created goes, pacnix deletes the account with userdel and keeps its home directory. The configuration has no passwords: the apply asks for the password of each account that it creates.";
+    description = "User accounts, by name. pacnix creates a missing account with useradd and sets the declared shell, groups and description of each account with usermod. When the declaration of an account that pacnix created goes, pacnix deletes the account with userdel and keeps its home directory. An account that existed before gets back the values that pacnix changed, except the values that changed after the last apply. The configuration has no passwords: the apply asks for the password of each account that it creates.";
     type = types.attrsOf (types.submodule ({ name, ... }: {
       options = {
         uid = mkOption {

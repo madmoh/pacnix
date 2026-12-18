@@ -150,7 +150,7 @@ pacnix downloads the packages into the pacman cache before the transaction. If a
 - `source`: a file that has the content.
 - `target`: the target of a symbolic link.
 
-`mode`, `user` and `group` set the permissions. pacnix writes regular files with an atomic replace. Some file systems, for example vfat, cannot keep a mode or an owner, because the mount options set them for all files. In this condition, pacnix refuses the apply before it changes the system, and the error shows the mount options. Set `mode = null` to use the mode and the owner that the mount options give, for example for a file on the EFI system partition, or change the mount options in [fstab](https://wiki.archlinux.org/title/Fstab). When you remove a declaration of a file, pacnix deletes the file. If the file was there before pacnix, pacnix restores the original file. Else, if a package owns the file, pacnix restores the file of the package.
+`mode`, `user` and `group` set the permissions. pacnix writes regular files with an atomic replace. Some file systems, for example vfat, cannot keep a mode or an owner, because the mount options set them for all files. In this condition, pacnix refuses the apply before it changes the system, and the error shows the mount options. Set `mode = null` to use the mode and the owner that the mount options give, for example for a file on the EFI system partition, or change the mount options in [fstab](https://wiki.archlinux.org/title/Fstab). When you remove a declaration of a file, pacnix deletes the file. If the file was there before pacnix, pacnix restores the original file. Else, if a package owns the file, pacnix restores the file of the package. If the file changed after the last apply, the file stays as it is, and the audit shows it when no package owns it.
 
 When possible, use the drop-in directories, for example `/etc/sysctl.d`, `/etc/systemd/system/*.d` and `/etc/default/grub.d`. Do not replace the complete file of a package.
 
@@ -173,7 +173,7 @@ Directories are files in [tmpfiles.d](https://man.archlinux.org/man/tmpfiles.d.5
 | `users.users.<name>.description` | The full name (GECOS field). |
 | `users.groups.<name>.gid` | A group, and the group ID of a new group. |
 
-The configuration contains no passwords. Before it changes the system, `pacnix apply` asks for the password of each account that it creates, and gives it to [chpasswd](https://man.archlinux.org/man/chpasswd.8). pacnix does not keep the password. Without a terminal, the new account has no password, and the summary tells you to set it with `passwd`. When you remove the declaration of an account that pacnix created, pacnix deletes the account with `userdel`. The home directory stays. pacnix does not delete an account that it did not create.
+The configuration contains no passwords. Before it changes the system, `pacnix apply` asks for the password of each account that it creates, and gives it to [chpasswd](https://man.archlinux.org/man/chpasswd.8). pacnix does not keep the password. Without a terminal, the new account has no password, and the summary tells you to set it with `passwd`. When you remove the declaration of an account that pacnix created, pacnix deletes the account with `userdel`. The home directory stays. pacnix does not delete an account that it did not create: it gives back the shell, description, primary group and groups that the account had before pacnix changed them. A value that you changed after the last apply stays.
 
 ### File systems and swap
 
@@ -242,7 +242,7 @@ To remove Secure Boot, turn off Secure Boot in the firmware first. pacnix stops 
 
 ### Services
 
-`units.enable`, `units.disable` and `units.mask` contain systemd system units. pacnix writes them as a [preset](https://man.archlinux.org/man/systemd.preset.5) file and runs `systemctl preset` for these units. When a unit goes from the configuration and pacnix changed its state, pacnix runs `systemctl preset` for it again, and its vendor preset decides its state. pacnix does not change the other units, also not a declared unit that was enabled before its declaration. pacnix starts a unit of `units.enable` when it enables the unit, and stops a unit when it disables the unit. pacnix does not start a unit that is enabled already, for example a unit that you stopped. When you mask a unit of `units.enable` by hand, `apply` unmasks it and enables it again. A mask keeps the other units as they are. Declare each unit that you need in `units.enable`, for example the display manager: pacnix does not enable the units of a new package through their vendor preset.
+`units.enable`, `units.disable` and `units.mask` contain systemd system units. pacnix writes them as a [preset](https://man.archlinux.org/man/systemd.preset.5) file and runs `systemctl preset` for these units. When a unit goes from the configuration and pacnix changed its state, pacnix gives the unit its state from before that change, and starts or stops it. If you changed the state of the unit after the last apply, the unit stays as it is. pacnix does not change the other units, also not a declared unit that was enabled before its declaration. pacnix starts a unit of `units.enable` when it enables the unit, and stops a unit when it disables the unit. pacnix does not start a unit that is enabled already, for example a unit that you stopped. When you mask a unit of `units.enable` by hand, `apply` unmasks it and enables it again. A mask keeps the other units as they are. Declare each unit that you need in `units.enable`, for example the display manager: pacnix does not enable the units of a new package through their vendor preset.
 
 ### Home
 
@@ -250,7 +250,17 @@ To remove Secure Boot, turn off Secure Boot in the firmware first. pacnix stops 
 
 Install software with `packages`, not with `home.packages`. An enabled program, for example `programs.git` or `programs.starship`, gets no package from Nix: pacnix sets its `package` option to `null`, or, when the option does not permit `null`, to a package that only links to the program of the same name in `/usr/bin`. Declare the program in `packages.repo`, as the first configuration does for Git.
 
-When a home file of the configuration exists and Home Manager did not make it, pacnix keeps it as `FILE.pacnix-hm-backup`, and the plan shows it. When the declaration of the file goes, the original comes back. When an application replaces a home file with its own file, pacnix replaces that file at the next change of the home configuration and keeps the first original. Declare a file that an application writes, for example `~/.config/mimeapps.list`, in `/etc/xdg` or not at all.
+When a home file of the configuration exists and Home Manager did not make it, pacnix keeps it as `FILE.pacnix-hm-backup`, and the plan shows it. When the declaration of the file goes, the original comes back. If an application replaced the file after the last apply, the file stays as it is, and the original stays as `FILE.pacnix-hm-backup` for the audit. When an application replaces a home file with its own file, pacnix replaces that file at the next change of the home configuration and keeps the first original. Declare a file that an application writes, for example `~/.config/mimeapps.list`, in `/etc/xdg` or not at all.
+
+`home.toml.<user>.<path>` sets selected keys in a TOML file that an application also writes, for example its settings file. `<path>` is relative to the home directory. `settings` contains the keys and their values. A nested attribute set sets only the keys that it names in that table. Set a key to `null` to remove it. `pacnix.lib.tomlDefault value` sets a key only when it is missing. For a top-level array of tables, `arrayKeys.<array>` names the string field that identifies each row: pacnix adds the declared rows that are missing and sets their declared keys. Other arrays are complete values. pacnix keeps all keys and rows that the configuration does not declare. pacnix changes only the declared values in the text, thus comments and the layout of the file stay. The file gets mode `0600` for the user.
+
+At each apply, pacnix sets the declared values again, also when the application changed them. When a declared value replaces a different value in the file, pacnix keeps the original value, and the plan tells this. When you remove the declaration of a key, the plan shows the result:
+
+- The key has the value of the last apply and had an original value: pacnix restores the original value (restoring the original settings).
+- The key has the value of the last apply and had no original value: pacnix removes the key, and the application uses its default (removing the settings that pacnix made). This also applies to a `tomlDefault` key that has its initial value, to a row that pacnix added and that contains only its identity field, and to a file that pacnix created and that is empty.
+- The key has a different value: the key keeps that value.
+
+To use the default of the application instead of an original value, keep the declaration and set the key to `null`.
 
 ### Scope
 

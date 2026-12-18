@@ -1,6 +1,7 @@
 use crate::generation::{Generation, STATE};
 use crate::{cmd, report, run_cmd};
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::process::Stdio;
@@ -9,6 +10,18 @@ use std::sync::Mutex;
 /// The accounts that pacnix created, one "user NAME" or "group NAME" a line.
 /// Only these go when their declaration goes.
 const CREATED: &str = "/var/lib/pacnix/accounts";
+
+/// For each account that existed before pacnix, each value that pacnix
+/// changed: the value before the first change and the value of the last apply.
+const ORIGINALS: &str = "/var/lib/pacnix/users.json";
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct Field {
+    original: String,
+    applied: String,
+}
+
+type Originals = BTreeMap<String, BTreeMap<String, Field>>;
 
 /// The passwords of the new accounts, from the start of the apply. They stay in memory.
 pub static PASSWORDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -20,6 +33,8 @@ pub struct Plan {
     usermod: Vec<(String, Vec<String>, Vec<String>)>,
     userdel: Vec<String>,
     groupdel: Vec<String>,
+    originals: Originals,
+    save: bool,
 }
 
 impl Plan {
@@ -74,7 +89,17 @@ pub fn plan(g: &Generation, old: &Generation) -> Result<Plan> {
             plan.groupadd.push((name.clone(), args));
         }
     }
-    for (name, u) in users {
+    let mine = created();
+    let before: Originals = std::fs::read(ORIGINALS).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let saved = |name: &String| before.get(name).cloned().unwrap_or_default();
+    let names: BTreeSet<&String> = users.keys().chain(before.keys()).collect();
+    for name in names {
+        let Some(u) = users.get(name) else {
+            if let Some(f) = entry("passwd", name) {
+                modify(&mut plan, name, &f, None, saved(name));
+            }
+            continue;
+        };
         let Some(f) = entry("passwd", name) else {
             let mut args = vec!["-m".to_string(), "-d".to_string(), u.home.clone()];
             let opt = |flag: &str, v: &Option<String>| v.iter().flat_map(|v| [flag.to_string(), v.clone()]).collect::<Vec<_>>();
@@ -91,33 +116,55 @@ pub fn plan(g: &Generation, old: &Generation) -> Result<Plan> {
         if let Some(uid) = u.uid.filter(|uid| f.get(2) != Some(&uid.to_string())) {
             bail!("users.users.{name}.uid is {uid}, and the existing account has the ID {}. pacnix does not change the ID of an account.", f[2]);
         }
-        let (mut args, mut what) = (Vec::new(), Vec::new());
-        if let Some(shell) = u.shell.as_ref().filter(|s| f.get(6) != Some(s)) {
-            args.extend(["-s".to_string(), shell.clone()]);
-            what.push(format!("shell {shell}"));
-        }
-        if let Some(d) = u.description.as_ref().filter(|d| f.get(4) != Some(d)) {
-            args.extend(["-c".to_string(), d.clone()]);
-            what.push(format!("description {d}"));
-        }
-        if let Some(group) = u.group.as_ref().filter(|grp| entry("group", grp).and_then(|e| e.get(2).cloned()) != f.get(3).cloned()) {
-            args.extend(["-g".to_string(), group.clone()]);
-            what.push(format!("primary group {group}"));
-        }
-        let want: BTreeSet<String> = u.extra_groups.iter().cloned().collect();
-        if supplementary(name) != want {
-            args.extend(["-G".to_string(), u.extra_groups.join(",")]);
-            what.push(format!("groups {}", if want.is_empty() { "none".to_string() } else { u.extra_groups.join(",") }));
-        }
-        if !args.is_empty() {
-            plan.usermod.push((name.clone(), args, what));
+        modify(&mut plan, name, &f, Some(u), saved(name));
+        // pacnix deletes an account that it created: it keeps no originals for it.
+        if mine.contains(&format!("user {name}")) {
+            plan.originals.remove(name);
         }
     }
-    let mine = created();
+    plan.save = plan.originals != before;
     let gone = |kind: &str, name: &String, declared: bool| !declared && mine.contains(&format!("{kind} {name}"));
     plan.userdel = old.m.users.users.keys().filter(|n| gone("user", n, users.contains_key(*n)) && entry("passwd", n).is_some()).cloned().collect();
     plan.groupdel = old.m.users.groups.keys().filter(|n| gone("group", n, groups.contains_key(*n)) && entry("group", n).is_some()).cloned().collect();
     Ok(plan)
+}
+
+/// The usermod of an existing account: the declared values, and the values
+/// from before pacnix of the fields that have no declaration, while they
+/// have the value of the last apply.
+fn modify(plan: &mut Plan, name: &str, f: &[String], u: Option<&crate::generation::User>, mut record: BTreeMap<String, Field>) {
+    let group = |gid: &str| entry("group", gid).map(|e| e[0].clone()).unwrap_or_else(|| gid.to_string());
+    let mut groups: Vec<String> = u.map(|u| u.extra_groups.clone()).unwrap_or_default();
+    groups.sort();
+    let current: Vec<String> = supplementary(name).into_iter().collect();
+    let fields = [
+        ("shell", "-s", f[6].clone(), u.and_then(|u| u.shell.clone())),
+        ("description", "-c", f[4].clone(), u.and_then(|u| u.description.clone())),
+        ("primary group", "-g", group(&f[3]), u.and_then(|u| u.group.clone())),
+        ("groups", "-G", current.join(","), u.map(|_| groups.join(","))),
+    ];
+    let (mut args, mut what) = (Vec::new(), Vec::new());
+    for (field, flag, now, want) in fields {
+        let (value, note) = match (want, record.remove(field)) {
+            (Some(want), r) => {
+                // A value that the account had already is no change of pacnix.
+                if let Some(original) = r.map(|r| r.original).or_else(|| (now != want).then(|| now.clone())) {
+                    plan.originals.entry(name.to_string()).or_default().insert(field.to_string(), Field { original, applied: want.clone() });
+                }
+                (want, "")
+            }
+            (None, Some(r)) if r.applied == now => (r.original, " (the state before pacnix)"),
+            (None, _) => continue,
+        };
+        if value != now {
+            args.extend([flag.to_string(), value.clone()]);
+            let shown = if value.is_empty() && field == "groups" { "none" } else { &value };
+            what.push(format!("{field} {shown}{note}"));
+        }
+    }
+    if !args.is_empty() {
+        plan.usermod.push((name.to_string(), args, what));
+    }
 }
 
 /// Asks for the password of each account that the apply creates, at the
@@ -163,6 +210,10 @@ pub fn apply(plan: &Plan) -> Result<()> {
     }
     for (name, args, _) in &plan.usermod {
         run_cmd(cmd("usermod", &[]).args(args).arg(name))?;
+    }
+    if plan.save {
+        std::fs::create_dir_all(STATE)?;
+        std::fs::write(ORIGINALS, serde_json::to_vec(&plan.originals)?)?;
     }
     for name in &plan.userdel {
         run_cmd(cmd("userdel", &[name]))?;

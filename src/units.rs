@@ -7,22 +7,40 @@ use std::io::Write;
 use std::path::Path;
 
 /// The preset file of pacnix. It has priority over the vendor presets of the
-/// packages. pacnix runs systemctl preset only for the declared units and the
-/// units whose state it changed: when a declaration goes, the vendor preset
-/// decides such a unit again, and the other units stay as they are.
+/// packages. pacnix runs systemctl preset only for the declared units: when a
+/// declaration goes, a unit whose state pacnix changed gets its state from
+/// before that change, and the other units stay as they are.
 pub const PRESET: &str = "/etc/systemd/system-preset/00-pacnix.preset";
 /// The units whose state pacnix changed for a declaration, and the units that it masked.
 const MADE: &str = "/var/lib/pacnix/units.json";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Made {
-    preset: BTreeSet<String>,
+    /// Each unit whose state pacnix changed, and whether it was enabled before the first change.
+    preset: BTreeMap<String, bool>,
     mask: BTreeSet<String>,
 }
 
-/// The record of the units that pacnix changed.
-fn made() -> Made {
-    std::fs::read(MADE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// The declared units of units.enable and units.disable, and their unit files.
+fn names(g: &Generation) -> BTreeSet<String> {
+    g.m.units.enable.iter().chain(&g.m.units.disable).flat_map(|u| [u.clone(), template(u)]).collect()
+}
+
+/// The record of the declared units that pacnix changed. A record of pacnix
+/// 0.27 or older lists only the units, also the units that changed through
+/// Also=: pacnix changed them, thus their earlier state is the opposite of
+/// the state that they have.
+fn made(now: &BTreeSet<String>, known: &BTreeSet<String>) -> Made {
+    #[derive(Deserialize)]
+    struct Old {
+        preset: BTreeSet<String>,
+        mask: BTreeSet<String>,
+    }
+    let bytes = std::fs::read(MADE).unwrap_or_default();
+    serde_json::from_slice(&bytes).ok().unwrap_or_else(|| match serde_json::from_slice::<Old>(&bytes) {
+        Ok(old) => Made { preset: old.preset.into_iter().filter(|u| known.contains(u)).map(|u| (u.clone(), !now.contains(&u))).collect(), mask: old.mask },
+        Err(_) => Made::default(),
+    })
 }
 const SCRATCH: &str = "/run/pacnix/preset-root";
 
@@ -31,7 +49,7 @@ pub struct Plan {
     preset: String,
     /// The units that systemctl preset gets: the declared units and the units that pacnix changed.
     touched: Vec<String>,
-    /// The declared units of units.enable and units.disable.
+    /// The declared units of units.enable and units.disable, and their unit files.
     listed: BTreeSet<String>,
     made: Made,
     now: BTreeSet<String>,
@@ -42,6 +60,8 @@ pub struct Plan {
     pub disable: Vec<String>,
     mask: Vec<String>,
     unmask: Vec<String>,
+    /// The units without a declaration that get their state from before pacnix: true to enable.
+    restore: BTreeMap<String, bool>,
     /// The systemctl commands that failed at an earlier apply.
     retry: Vec<String>,
 }
@@ -50,12 +70,18 @@ impl Plan {
     pub fn print(&self, l: &mut crate::generation::Lines) {
         let mut add = |u: &String, line: String| l.push((u.clone(), line));
         for u in &self.enable {
-            add(u, match self.declared.contains(u) {
-                true => format!("Enable and start unit {u}"),
-                false => format!("Enable unit {u} (a vendor preset, it starts at the next boot)"),
+            add(u, match (self.declared.contains(u), self.restore.contains_key(u)) {
+                (_, true) => format!("Enable and start unit {u} (the state before pacnix)"),
+                (true, _) => format!("Enable and start unit {u}"),
+                _ => format!("Enable unit {u} (a vendor preset, it starts at the next boot)"),
             });
         }
-        self.disable.iter().for_each(|u| add(u, format!("Disable and stop unit {u}")));
+        for u in &self.disable {
+            add(u, match self.restore.contains_key(u) {
+                true => format!("Disable and stop unit {u} (the state before pacnix)"),
+                false => format!("Disable and stop unit {u}"),
+            });
+        }
         self.mask.iter().for_each(|u| add(u, format!("Mask unit {u}")));
         self.unmask.iter().for_each(|u| add(u, format!("Unmask unit {u}")));
         let retry = self.retry.iter().filter(|c| !c.starts_with("systemctl try-restart "));
@@ -154,15 +180,18 @@ fn simulate(g: &Generation, old: &Generation, preset: &str, units: Option<&[Stri
     enabled
 }
 
-/// The declared units and the units that pacnix changed, whose unit file
-/// exists and stays: a unit whose declared unit file goes stops with it.
-fn touched(g: &Generation, old: &Generation, made: &Made, states: &BTreeMap<String, String>) -> Vec<String> {
-    let gone = |u: &str| [u.to_string(), template(u)].iter().any(|f| {
+/// Whether the unit file exists and stays: a unit whose declared unit file goes stops with it.
+fn stays(g: &Generation, old: &Generation, states: &BTreeMap<String, String>, u: &str) -> bool {
+    let gone = [u.to_string(), template(u)].iter().any(|f| {
         let path = format!("/etc/systemd/system/{f}");
         old.m.files.contains_key(&path) && !g.m.files.contains_key(&path)
     });
-    let all = g.m.units.enable.iter().chain(&g.m.units.disable).chain(&made.preset);
-    let mut units: Vec<String> = all.filter(|u| (states.contains_key(*u) || states.contains_key(&template(u))) && !gone(u)).cloned().collect();
+    (states.contains_key(u) || states.contains_key(&template(u))) && !gone
+}
+
+/// The declared units whose unit file exists and stays.
+fn touched(g: &Generation, old: &Generation, states: &BTreeMap<String, String>) -> Vec<String> {
+    let mut units: Vec<String> = g.m.units.enable.iter().chain(&g.m.units.disable).filter(|u| stays(g, old, states, u)).cloned().collect();
     units.sort();
     units.dedup();
     units
@@ -175,20 +204,28 @@ pub fn plan(g: &Generation, old: &Generation, all: bool) -> Result<Plan> {
     let mut plan = Plan { preset: preset_text(g), declared: g.m.units.enable.iter().cloned().collect(), ..Default::default() };
     let states = unit_states(None)?;
     let now = in_state(&states, "enabled");
-    plan.made = made();
-    plan.listed = g.m.units.enable.iter().chain(&g.m.units.disable).cloned().collect();
+    plan.listed = names(g);
+    plan.made = made(&now, &plan.listed.union(&names(old)).cloned().collect());
     let masked = in_state(&states, "masked");
     let masks: BTreeSet<&String> = g.m.units.mask.iter().collect();
     // A declared unit that is masked by hand gets unmasked, as a declared unit that is disabled by hand gets enabled.
     let drift: Vec<String> = g.m.units.enable.iter().filter(|u| masked.contains(*u) && !masks.contains(u)).cloned().collect();
-    plan.touched = touched(g, old, &plan.made, &states);
+    plan.touched = touched(g, old, &states);
     // systemctl preset fails for a masked unit, and a mask already keeps the unit from starting.
     plan.touched.retain(|u| !masked.contains(u) || drift.contains(u));
-    let after = match (all, plan.touched.is_empty()) {
+    let mut after = match (all, plan.touched.is_empty()) {
         (true, _) => simulate(g, old, &plan.preset, None, &drift)?,
         (false, true) => now.clone(),
         (false, false) => simulate(g, old, &plan.preset, Some(&plan.touched), &drift)?,
     };
+    // A unit without a declaration gets its earlier state while it has the state that pacnix gave it.
+    if !all {
+        let free = |u: &&String| !plan.listed.contains(*u) && !masked.contains(*u) && stays(g, old, &states, u);
+        plan.restore = plan.made.preset.iter().filter(|(u, before)| free(u) && now.contains(*u) != **before).map(|(u, b)| (u.clone(), *b)).collect();
+        for (u, enable) in &plan.restore {
+            if *enable { after.insert(u.clone()) } else { after.remove(u) };
+        }
+    }
     let known = in_state(&states, "disabled");
     plan.enable = after.difference(&now).cloned().collect();
     plan.enable.extend(
@@ -284,12 +321,19 @@ pub fn apply(plan: &Plan, changed: &[String]) -> Result<()> {
     if !units.is_empty() {
         run_cmd(cmd("systemctl", &["preset"]).args(&units))?;
     }
+    // leaving() disabled and stopped the units that go back to disabled.
+    for u in plan.restore.iter().filter(|r| *r.1).map(|r| r.0) {
+        systemctl(&format!("systemctl enable {u}"), &["enable", u])?;
+    }
     let states = unit_states(None)?;
     let after = in_state(&states, "enabled");
-    // The record: the units that this apply changed, less the units that went back to their vendor preset.
+    // The record: the declared units that pacnix changed, and the units that did not get their earlier state yet.
+    // systemctl enable and disable also change the units of Also=, as systemctl preset does.
     let mut made = plan.made.clone();
-    made.preset.retain(|u| plan.listed.contains(u));
-    made.preset.extend(before.symmetric_difference(&after).cloned());
+    made.preset.retain(|u, _| plan.listed.contains(u) || plan.restore.get(u).is_some_and(|enable| after.contains(u) != *enable));
+    for u in before.symmetric_difference(&after).filter(|u| plan.listed.contains(*u) && !plan.restore.contains_key(*u)) {
+        made.preset.entry(u.clone()).or_insert_with(|| before.contains(u));
+    }
     made.mask.extend(plan.mask.iter().cloned());
     made.mask.retain(|u| !plan.unmask.contains(u));
     std::fs::write(MADE, serde_json::to_vec(&made)?)?;
@@ -299,7 +343,7 @@ pub fn apply(plan: &Plan, changed: &[String]) -> Result<()> {
         systemctl(&format!("systemctl stop {u}"), &["stop", u])?;
     }
     let instances = plan.enable.iter().filter(|u| u.contains('@') && !u.contains("@."));
-    let started: BTreeSet<&String> = after.difference(before).filter(|u| plan.declared.contains(*u)).chain(instances).collect();
+    let started: BTreeSet<&String> = after.difference(before).filter(|u| plan.declared.contains(*u) || plan.restore.contains_key(*u)).chain(instances).collect();
     let mut done = Vec::new();
     for u in &started {
         if u.ends_with(".target") || u.contains("@.") {
@@ -337,7 +381,7 @@ pub fn apply(plan: &Plan, changed: &[String]) -> Result<()> {
 fn touched_now(plan: &Plan) -> Result<Vec<String>> {
     let states = unit_states(None)?;
     let exists = |u: &&String| states.get(*u).or_else(|| states.get(&template(u))).is_some_and(|s| s != "masked");
-    let declared = plan.declared.iter().chain(&plan.touched).chain(&plan.enable).filter(exists);
+    let declared = plan.declared.iter().chain(&plan.touched).chain(&plan.enable).filter(|u| !plan.restore.contains_key(*u)).filter(exists);
     let mut units: Vec<String> = declared.cloned().collect();
     units.sort();
     units.dedup();
