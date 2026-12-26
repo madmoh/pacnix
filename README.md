@@ -149,12 +149,37 @@ pacnix downloads the packages into the pacman cache before the transaction. If a
 - `text`: the content, exactly as written. pacnix adds no newline at the end, as [`environment.etc`](https://search.nixos.org/options?query=environment.etc) of NixOS. A Nix string with `''` adds the newline of its last line. For a final newline, end the text with `\n`.
 - `source`: a file that has the content.
 - `target`: the target of a symbolic link.
+- `packageFile`: a file of an installed package that has the content, for example `/usr/share/refind/refind_x64.efi`.
 
 `mode`, `user` and `group` set the permissions. pacnix writes regular files with an atomic replace. Some file systems, for example vfat, cannot keep a mode or an owner, because the mount options set them for all files. In this condition, pacnix refuses the apply before it changes the system, and the error shows the mount options. Set `mode = null` to use the mode and the owner that the mount options give, for example for a file on the EFI system partition, or change the mount options in [fstab](https://wiki.archlinux.org/title/Fstab). When you remove a declaration of a file, pacnix deletes the file. If the file was there before pacnix, pacnix restores the original file. Else, if a package owns the file, pacnix restores the file of the package. If the file changed after the last apply, the file stays as it is, and the audit shows it when no package owns it.
+
+A file with `packageFile` follows its package. A pacman hook, which pacnix declares for these files, writes the file again when pacman installs or upgrades the package, also without `pacnix apply`. When the package goes, the copy stays until you remove its declaration. Use this option for an EFI binary on the EFI system partition:
+
+```nix
+files."/efi/EFI/tools/refind_x64.efi" = {
+  packageFile = "/usr/share/refind/refind_x64.efi";
+  mode = null;
+};
+```
+
+pacnix writes files below the EFI system partition only when a vfat file system is mounted there, and when it is the device of `fileSystems`, if you declare it. The pacman hook makes the same check. If the check or the signature fails, the old file stays, pacman shows the error, and the next `pacnix apply` writes the file.
 
 When possible, use the drop-in directories, for example `/etc/sysctl.d`, `/etc/systemd/system/*.d` and `/etc/default/grub.d`. Do not replace the complete file of a package.
 
 Directories are files in [tmpfiles.d](https://man.archlinux.org/man/tmpfiles.d.5).
+
+### Desktop entries
+
+`desktopOverrides.<id>` changes keys of a [desktop entry](https://specifications.freedesktop.org/desktop-entry-spec/latest/) of a package. `<id>` is the name of the file in `/usr/share/applications` without `.desktop`:
+
+```nix
+desktopOverrides.mpv = {
+  settings = { Exec = "mpv --profile=big %U"; NoDisplay = true; TryExec = null; };
+  actions.new-window.Exec = "mpv --profile=big";
+};
+```
+
+`settings` contains keys of the entry, and `actions.<action>` contains keys of an action. `null` removes a key. Each name is one key: `Name` does not change `Name[de]`. An `Exec` also sets `DBusActivatable=false`, because an application that starts through D-Bus does not use `Exec`. pacnix writes the changed entry to `/usr/local/share/applications`, which has priority, and keeps all other keys, actions and comments of the package. The pacman hook of `packageFile` updates the entry with its package. When no installed package has the entry, pacnix deletes the changed entry, and it writes the entry again when a package brings it. An action that the package does not have stays absent.
 
 ### Triggers
 
@@ -210,13 +235,13 @@ systemd-boot shows Windows only when the Windows Boot Manager is on the same EFI
 |---|---|
 | `boot.loader.systemd-boot.secureBoot.enable` | [Secure Boot](https://wiki.archlinux.org/title/Unified_Extensible_Firmware_Interface/Secure_Boot) with [sbctl](https://man.archlinux.org/man/sbctl.8) and the keys of this host. Needs systemd-boot. |
 | `.dbAdditions` | The other keys and hashes that `sbctl enroll-keys` adds to the firmware: `microsoft`, `firmware-builtin`, `tpm-eventlog`. The default is `[ "microsoft" ]`, for the option ROMs of graphics cards and for Windows. Without the Microsoft keys, use `[ "tpm-eventlog" ]`: sbctl adds the hashes of the option ROMs that the firmware loaded. When sbctl refuses the keys because of an option ROM, the firmware stays in Setup Mode, and the summary shows the next step. pacnix does not ignore this check of sbctl. |
-| `.extraFiles` | Other EFI binaries to sign, for example the kernel of an entry that pacnix did not write. pacnix also signs the files of the entries in `loader/entries`. |
+| `.extraFiles` | Other EFI binaries to sign, for example the kernel of an entry that pacnix did not write. pacnix also signs the files of the entries in `loader/entries` and the `.efi` files with `packageFile` on the EFI system partition. |
 | `boot.initrd.luks.devices.<name>.device` | The LUKS device of `/dev/mapper/<name>` in the initramfs, for example `UUID=…`. pacnix writes `/etc/crypttab.initramfs`. Needs mkinitcpio with the `sd-encrypt` hook. |
 | `.options` | Other options of [crypttab](https://man.archlinux.org/man/crypttab.5), for example `[ "discard" ]`. |
 | `.tpm2.enable`, `.tpm2.pcrs`, `.tpm2.pin` | Unlock the device with the TPM2 chip, through [systemd-cryptenroll](https://man.archlinux.org/man/systemd-cryptenroll.1). The default PCR list is `[ 7 ]`, the Secure Boot state. With `pin`, the initramfs asks for a PIN. |
 | `.recoveryKey` | Enroll a recovery key once. |
 
-pacnix creates the keys in `/var/lib/sbctl` when they are missing, and signs systemd-boot, the UKIs and the kernels of the entries. The pacman hook and the mkinitcpio hook of sbctl sign them again after each update. When a file that pacnix saved in the database of sbctl is no longer a boot file of the configuration, pacnix removes it from the database. The files that you save with `sbctl sign -s` stay. When the firmware is in Setup Mode, pacnix enrolls the keys. The keys do not go into the configuration.
+pacnix creates the keys in `/var/lib/sbctl` when they are missing, and signs systemd-boot, the UKIs and the kernels of the entries. The pacman hook and the mkinitcpio hook of sbctl sign them again after each update. A file with `packageFile` gets its signature before it replaces the old file. When a file that pacnix saved in the database of sbctl is no longer a boot file of the configuration, pacnix removes it from the database. The files that you save with `sbctl sign -s` stay. When the firmware is in Setup Mode, pacnix enrolls the keys. The keys do not go into the configuration.
 
 Do these steps in the firmware setup. The summary of the apply tells the next step:
 
@@ -262,6 +287,19 @@ At each apply, pacnix sets the declared values again, also when the application 
 
 To use the default of the application instead of an original value, keep the declaration and set the key to `null`.
 
+`home.qsettings.<user>.<path>.settings` does the same for an INI file of [QSettings](https://doc.qt.io/qt-6/qsettings.html), the settings class of Qt:
+
+```nix
+home.qsettings.me.".config/app/app.ini".settings = {
+  SingleInstance = true;
+  "GUI/Theme" = "dark";
+  "GUI/Columns" = [ "name" "size" ];
+  "GUI/Old" = null;
+};
+```
+
+Use the keys that the application gives to QSettings: a key without a group is in the section `[General]`. A value is a string, a number, a Boolean value, a list of these, or `null`. pacnix writes the values as Qt does, changes only the lines of the declared keys, and keeps the lines of the other settings, also binary values such as `@ByteArray` and `@Variant`. A value that Qt reads as the declared value is no change. Close the application before the apply when it writes its settings at exit.
+
 ### Scope
 
 Declare the input that an application reads:
@@ -292,7 +330,7 @@ Run pacnix as your user. pacnix starts itself again with `sudo`, which asks for 
 | Command | Function |
 |---|---|
 | `pacnix apply` | Shows the plan, upgrades the system, then makes it agree with the configuration. It also shows the Arch Linux news since the last upgrade. `--no-plan`, `--no-upgrade` and `--no-config` skip a stage. With `--no-upgrade --no-config`, it shows the plan and changes nothing. |
-| `pacnix uninstall` | Removes pacnix, aurutils and Nix with pacman, and deletes the data, users and groups that they made. The declared files, units and packages stay. The Home Manager files become copies outside the Nix store. |
+| `pacnix uninstall` | Removes pacnix, aurutils and Nix with pacman, and deletes the data, users and groups that they made. The declared files, units and packages stay. Files with `packageFile` and changed desktop entries stay without updates, because their pacman hook goes. The Home Manager files become copies outside the Nix store. |
 | `pacnix audit` | Shows the state that the configuration does not explain: files without an owner, changed package files, `.pacnew` files, explicitly installed packages that are not declared, enabled units that are not declared and that no vendor preset enables, and paths in home directories that no claim explains. It shows first if a reboot is necessary, the install notes of the last change and the notices of the last 30 days. Then it shows one alphabetical list of the paths that no package, declaration or claim owns, each with its clue, a list for each other kind of difference, and what to do. Last, it shows the numbered leftovers of removed packages and features and the broken links, and asks which to delete. |
 
 `apply` asks only for the secrets that the changes need, before it changes the system: the passwords of new accounts and the passphrases and PINs of LUKS devices. The configuration is the approval of each change. The changes of AUR packages and the Arch Linux news show as notices at the end of `apply`, and in `pacnix audit` for 30 days. `uninstall` asks before it changes the system. As with pacman, the answers of `audit` and `uninstall` come from the standard input, also without a terminal.

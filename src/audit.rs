@@ -915,9 +915,7 @@ fn homes(g: &Generation) -> Result<Vec<(String, BTreeSet<String>)>> {
             continue;
         }
         let mut managed: BTreeSet<String> = BTreeSet::new();
-        if let Some(files) = g.m.toml.get(f[0]) {
-            managed.extend(files.keys().cloned());
-        }
+        managed.extend([&g.m.toml, &g.m.qsettings].iter().filter_map(|m| m.get(f[0])).flat_map(|files| files.keys().cloned()));
         if let Some(current) = crate::home::current(f[5]) {
             let files = format!("{current}/home-files");
             for e in walkdir::WalkDir::new(&files).min_depth(1).into_iter().flatten() {

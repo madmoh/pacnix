@@ -16,7 +16,39 @@ use toml::{Table, Value};
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
     settings: Map<String, Json>,
+    #[serde(default)]
     array_keys: BTreeMap<String, String>,
+}
+
+// The format of a settings file. A record without it is of a TOML file.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+enum Format {
+    #[default]
+    Toml,
+    Qt,
+}
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Toml => "TOML",
+            Self::Qt => "Qt settings",
+        }
+    }
+
+    fn parse(self, text: &str) -> Result<Table> {
+        match self {
+            Self::Toml => text.parse().map_err(|_| anyhow::anyhow!("Invalid TOML. Check the file syntax.")),
+            Self::Qt => Ok(crate::qsettings::parse(text)),
+        }
+    }
+
+    fn edit(self, text: &str, table: &Table) -> Result<String> {
+        match self {
+            Self::Toml => Ok(edit(text, table).map_or_else(|| toml::to_string(table), Ok)?),
+            Self::Qt => crate::qsettings::edit(text, table),
+        }
+    }
 }
 
 // Only selected leaves enter the private record. TOML literals retain types
@@ -293,6 +325,8 @@ struct Target {
 #[derive(Serialize, Deserialize)]
 struct Record {
     target: Target,
+    #[serde(default)]
+    format: Format,
     tree: Option<Tree>,
     // If interrupted between the file and record renames, the written
     // version identifies which set of originals applies.
@@ -421,10 +455,8 @@ impl Change {
         }
         let before = if target.uid == u32::MAX { None } else { target.read()? };
         let text = before.as_ref().map(|(s, _)| s.as_str());
-        let mut table = text
-            .unwrap_or("")
-            .parse::<Table>()
-            .map_err(|_| anyhow::anyhow!("Invalid TOML. Check the file syntax."))?;
+        let format = self.record.format;
+        let mut table = format.parse(text.unwrap_or(""))?;
         let mut old = self.record.tree.clone();
         if let Some((hash, tree)) = &self.record.pending
             && *hash == text.map(digest)
@@ -464,11 +496,14 @@ impl Change {
             _ => "",
         };
         let action = action.map(|i| (i, note));
+        // The plan also makes the text, thus it refuses a file that apply cannot change.
+        let output = if original == output || delete { text.unwrap_or("").to_owned() } else { format.edit(text.unwrap_or(""), &table)? };
         if !write {
             return Ok(action);
         }
         let mut record = Record {
             target,
+            format,
             tree: old,
             pending: None,
         };
@@ -479,7 +514,6 @@ impl Change {
             let mut file = None;
             let mut hash = None;
             if !delete {
-                let output = if original == output { text.unwrap_or("").to_owned() } else { edit(text.unwrap_or(""), &table).unwrap_or(output) };
                 let mut tmp = NamedTempFile::new_in(pinned(&dir))?;
                 tmp.as_file().set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
                 tmp.write_all(output.as_bytes())?;
@@ -507,7 +541,7 @@ impl Change {
 
     pub fn apply(&self) -> Result<()> {
         let path = self.record.target.path();
-        crate::isolated(&format!("update TOML settings in {path}"), || {
+        crate::isolated(&format!("update {} file {path}", self.record.format.name()), || {
             self.reconcile(true)?;
             Ok(())
         })?;
@@ -530,8 +564,9 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
             }
         }
     }
-    for (user, files) in &g.m.toml {
-        ensure!(!user.is_empty() && !user.starts_with('-'), "Invalid home.toml user.");
+    let declared = g.m.toml.iter().map(|f| (Format::Toml, f)).chain(g.m.qsettings.iter().map(|f| (Format::Qt, f)));
+    for (format, (user, files)) in declared {
+        ensure!(!user.is_empty() && !user.starts_with('-'), "Invalid user of a {} file.", format.name());
         for (relative, spec) in files {
             ensure!(
                 relative.split('/').all(|p| !matches!(p, "" | "." | "..")) && !relative.chars().any(char::is_control),
@@ -539,12 +574,12 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
             );
             ensure!(
                 !Path::new(relative).ancestors().skip(1).any(|p| files.contains_key(p.to_str().unwrap())),
-                "A home.toml file cannot contain another file."
+                "A settings file cannot contain another file."
             );
             let target = match account(user, relative)? {
                 Some(t) => t,
                 None => {
-                    let u = g.m.users.users.get(user).with_context(|| format!("Unknown home.toml user {user}."))?;
+                    let u = g.m.users.users.get(user).with_context(|| format!("Unknown user {user} of a {} file.", format.name()))?;
                     Target {
                         user: user.clone(),
                         home: u.home.clone(),
@@ -559,6 +594,7 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
             let change = changes.entry(path.clone()).or_insert_with(|| Change {
                 record: Record {
                     target: target.clone(),
+                    format,
                     tree: None,
                     pending: None,
                 },
@@ -568,13 +604,18 @@ pub fn plan(g: &Generation, lines: &mut [Lines; 3]) -> Result<Vec<Change>> {
                 change.spec.is_none() && change.record.target.uid == target.uid && change.record.target.user == *user,
                 "Conflicting ownership of {path}."
             );
-            change.spec = Some(spec.clone());
+            ensure!(change.record.format == format, "Remove the old declaration of {path} before changing its format.");
+            let mut spec = spec.clone();
+            if format == Format::Qt {
+                spec.settings = crate::qsettings::settings(&spec.settings)?;
+            }
+            change.spec = Some(spec);
         }
     }
     for (path, change) in &changes {
-        if let Some((i, note)) = change.reconcile(false).with_context(|| format!("Check TOML settings in {path}"))? {
+        if let Some((i, note)) = change.reconcile(false).with_context(|| format!("Check {} file {path}", change.record.format.name()))? {
             let verb = ["Creating", "Changing", "Deleting"][i];
-            lines[i].push((path.clone(), format!("{verb} TOML file {path}{note}")));
+            lines[i].push((path.clone(), format!("{verb} {} file {path}{note}", change.record.format.name())));
         }
     }
     Ok(changes.into_values().collect())

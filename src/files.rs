@@ -1,5 +1,5 @@
 use crate::generation::{FileSpec, Generation, Trigger};
-use crate::{Ctx, cmd, output_any, report, run_cmd};
+use crate::{cmd, output_any, package_files, report, run_cmd, secure};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,12 +87,19 @@ fn original(path: &str) -> std::path::PathBuf {
 
 /// True if the file on disk has the declared content, mode and owner.
 pub fn matches(path: &str, spec: &FileSpec) -> bool {
+    if package_files::waits(spec) {
+        return std::fs::symlink_metadata(path).is_err();
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
     if let Some(target) = &spec.target {
         return std::fs::read_link(path).is_ok_and(|t| t == Path::new(target));
     }
     let owned = mode(spec).is_none_or(|m| meta.mode() & 0o7777 == m && Some(meta.uid()) == id(&spec.user, true) && Some(meta.gid()) == id(&spec.group, false));
-    meta.file_type().is_file() && owned && sha256(Path::new(path)) == sha256(Path::new(&spec.source))
+    let content = || match spec.package {
+        true => package_files::current(path, spec),
+        false => sha256(Path::new(path)) == sha256(Path::new(&spec.source)),
+    };
+    meta.file_type().is_file() && owned && content()
 }
 
 /// Maps paths to the packages that own them.
@@ -111,9 +118,9 @@ pub fn owners(paths: &[&str]) -> BTreeMap<String, String> {
 
 /// Refuses files below a declared mount point that does not have the declared
 /// file system, for example an EFI system partition that is not mounted yet.
-fn check_mounts(g: &Generation) -> Result<()> {
+fn check_mounts(g: &Generation, below: impl Fn(&str) -> bool) -> Result<()> {
     for (point, fs) in &g.m.mounts {
-        if fs == "auto" || !g.m.files.keys().any(|p| Path::new(p).starts_with(point)) {
+        if fs == "auto" || !below(point) {
             continue;
         }
         // Reading the directory mounts an automount.
@@ -125,12 +132,31 @@ fn check_mounts(g: &Generation) -> Result<()> {
             Some(t) => bail!("{point} has the file system {t}, and the configuration declares {fs}. Mount the {fs} file system at {point}, then run pacnix again."),
             None => bail!("{point} is not a mount point, and pacnix writes files below it only on the declared {fs} file system. Mount it, then run pacnix again. A change of /etc/fstab mounts it only at the next boot."),
         }
+        // The EFI system partition of a different disk also has the file system vfat.
+        let esp = &g.m.boot.secure_boot.esp;
+        if let Some(device) = g.m.boot.esp_device.as_ref().filter(|_| point == esp) {
+            let mounted = cmd("findmnt", &["-rn", "-M", point, "-S", device]).output().context("run findmnt")?;
+            if !mounted.status.success() {
+                bail!("{point} is not mounted from {device}, and pacnix writes files below it only on the declared device. Mount {device} at {point}, then run pacnix again.");
+            }
+        }
     }
     Ok(())
 }
 
-pub fn plan(_ctx: &Ctx, g: &Generation, ledger: &[Generation]) -> Result<Plan> {
-    check_mounts(g)?;
+/// Refuses a file whose declared mount is not there.
+pub fn check_mount(g: &Generation, path: &str) -> Result<()> {
+    check_mounts(g, |point| Path::new(path).starts_with(point))
+}
+
+/// Whether a declared file of a generation follows a package file.
+pub fn follow_packages(g: &Generation) -> bool {
+    g.m.files.values().any(|s| s.package)
+}
+
+pub fn plan(g: &Generation, ledger: &[Generation]) -> Result<Plan> {
+    check_mounts(g, |point| g.m.files.keys().any(|p| Path::new(p).starts_with(point)))?;
+    let record = package_files::record()?;
     let mut plan = Plan::default();
     plan.stale = g.m.files.keys().chain(ledger.iter().flat_map(|l| l.m.files.keys())).map(|p| temporary(p)).filter(|t| t.symlink_metadata().is_ok()).collect();
     // Triggers of the previous generation also run, so that a dropped feature
@@ -142,18 +168,19 @@ pub fn plan(_ctx: &Ctx, g: &Generation, ledger: &[Generation]) -> Result<Plan> {
     let managed: BTreeSet<&String> = ledger.iter().flat_map(|l| l.m.files.keys()).collect();
     let previous = ledger.first().map(|l| &l.m.files);
     let mut ask: Vec<&str> = g.m.files.keys().filter(|p| !managed.contains(p) && Path::new(p).exists()).map(String::as_str).collect();
-    let dropped: Vec<&String> = managed.iter().copied().filter(|p| !g.m.files.contains_key(*p)).collect();
+    let dropped: Vec<&String> = managed.iter().copied().filter(|p| g.m.files.get(*p).is_none_or(|s| record.contains_key(*p) && package_files::waits(s))).collect();
     ask.extend(dropped.iter().map(|s| s.as_str()));
     let owner = owners(&ask);
     // The files of the active generation, the kept originals and the files that a
     // pending generation wrote are pacnix's. A pending generation can stop before
     // it writes its files, for example at a build failure.
     let ours = |p: &String| {
-        previous.is_some_and(|f| f.contains_key(p))
+        previous.and_then(|f| f.get(p)).is_some_and(|s| !s.package)
+            || record.contains_key(p)
             || original(p).symlink_metadata().is_ok()
             || ledger.iter().skip(1).any(|l| l.m.files.get(p).is_some_and(|spec| matches(p, spec)))
     };
-    for (path, spec) in &g.m.files {
+    for (path, spec) in g.m.files.iter().filter(|(_, s)| !package_files::waits(s)) {
         if Path::new(&format!("{path}.pacnew")).exists() {
             plan.pacnew.push(path.clone());
         }
@@ -172,19 +199,30 @@ pub fn plan(_ctx: &Ctx, g: &Generation, ledger: &[Generation]) -> Result<Plan> {
         let reason = if meta.is_none() {
             None
         } else if ours(path) {
-            (previous.and_then(|f| f.get(path)) == Some(spec)).then(|| "it differs from the declaration".to_string())
+            (!spec.package && previous.and_then(|f| f.get(path)) == Some(spec)).then(|| "it differs from the declaration".to_string())
         } else {
             plan.adopt.push(path.clone());
             Some(format!("pacnix keeps the original{}", owner.get(path).map(|pkg| format!(" of package {pkg}")).unwrap_or_default()))
         };
-        let notes: Vec<String> = [reason, perm, value(spec.target.as_deref().map(Path::new).unwrap_or(Path::new(&spec.source)), spec.target.is_some())].into_iter().flatten().collect();
+        let value = match (&spec.target, spec.package, &spec.desktop) {
+            (_, true, Some(_)) => Some(format!("package file {} with the declared changes", spec.source)),
+            (_, true, None) => Some(format!("a copy of package file {}", spec.source)),
+            (target, ..) => value(Path::new(target.as_ref().unwrap_or(&spec.source)), target.is_some()),
+        };
+        let notes: Vec<String> = [reason, perm, value].into_iter().flatten().collect();
         let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         let why = if meta.is_none() { format!("create{notes}") } else { notes };
         plan.write.push((path.clone(), why));
     }
     for path in dropped {
         // A file that changed after the last apply is no longer what pacnix wrote: it stays.
-        if previous.and_then(|f| f.get(path)).is_some_and(|spec| !matches(path, spec)) {
+        let changed = match record.get(path) {
+            Some(written) => std::fs::read(path).is_ok_and(|data| package_files::digest(&data) != *written),
+            // pacnix did not write it, because no installed package has the package file.
+            None if ledger.iter().find_map(|l| l.m.files.get(path)).is_some_and(|s| s.package) => continue,
+            None => previous.and_then(|f| f.get(path)).is_some_and(|spec| !matches(path, spec)),
+        };
+        if changed {
             plan.keep.push(path.clone());
             continue;
         }
@@ -203,7 +241,7 @@ pub fn plan(_ctx: &Ctx, g: &Generation, ledger: &[Generation]) -> Result<Plan> {
     Ok(plan)
 }
 
-pub fn check(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<()> {
+pub fn check(g: &Generation, plan: &Plan) -> Result<()> {
     let mut probed = BTreeSet::new();
     for (path, _) in &plan.write {
         let spec = &g.m.files[path];
@@ -270,14 +308,18 @@ pub fn temporary(path: &str) -> std::path::PathBuf {
     target.with_file_name(format!(".{}.pacnix-new", target.file_name().unwrap().to_string_lossy()))
 }
 
-fn write_temporary(path: &str, spec: &FileSpec) -> Result<()> {
+fn write_temporary(g: &Generation, path: &str) -> Result<()> {
+    let spec = &g.m.files[path];
     let tmp = temporary(path);
     std::fs::create_dir_all(tmp.parent().context("file has no directory")?)?;
     if let Some(link) = &spec.target {
         std::os::unix::fs::symlink(link, &tmp)?;
         return Ok(());
     }
-    let data = std::fs::read(&spec.source)?;
+    let data = match spec.package {
+        true => package_files::content(spec)?.with_context(|| format!("no installed package has the file {}. Declare its package", spec.source))?,
+        false => std::fs::read(&spec.source)?,
+    };
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(&data)?;
     if let Some(m) = mode(spec) {
@@ -285,6 +327,10 @@ fn write_temporary(path: &str, spec: &FileSpec) -> Result<()> {
         let gid = id(&spec.group, false).with_context(|| format!("group {} does not exist", spec.group))?;
         std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
         f.set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    drop(f);
+    if spec.package {
+        secure::sign_staged(g, path, &tmp)?;
     }
     Ok(())
 }
@@ -332,7 +378,7 @@ pub fn prune_dirs(path: &str) {
 }
 
 /// Returns the paths that changed.
-pub fn apply(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<Vec<String>> {
+pub fn apply(g: &Generation, plan: &Plan) -> Result<Vec<String>> {
     let mut changed = Vec::new();
     let changing = changes(plan);
     // The step shows the lines of the plan.
@@ -357,15 +403,39 @@ pub fn apply(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<Vec<String>> {
         std::fs::create_dir_all(keep.parent().unwrap())?;
         run_cmd(cmd("cp", &["-a", "-T", path]).arg(&keep)).with_context(|| format!("keep the original of {path}"))?;
     }
+    let mut record = package_files::record()?;
+    let before = record.clone();
+    record.retain(|p, _| g.m.files.get(p).is_none_or(|s| s.package));
+    let mut staged = Vec::new();
     for (path, _) in &plan.write {
-        write_temporary(path, &g.m.files[path]).with_context(|| format!("write {path}"))?;
+        // A package file that is missing or that sbctl cannot sign does not stop the apply, and the file stays as it is.
+        if !g.m.files[path].package {
+            write_temporary(g, path).with_context(|| format!("write {path}"))?;
+        } else if !crate::isolated(&format!("write {path}"), || write_temporary(g, path))? {
+            let _ = std::fs::remove_file(temporary(path));
+            if plan.adopt.contains(path) {
+                let keep = original(path);
+                std::fs::remove_file(&keep)?;
+                prune_dirs(&keep.display().to_string());
+            }
+            continue;
+        } else {
+            record.insert(path.clone(), package_files::digest(&std::fs::read(temporary(path))?));
+        }
+        staged.push(path);
     }
-    if !plan.write.is_empty() {
+    if !staged.is_empty() {
         unsafe { libc::sync() };
     }
-    for (path, _) in &plan.write {
+    if record != before {
+        package_files::save(&record)?;
+    }
+    for path in staged {
         std::fs::rename(temporary(path), path).with_context(|| format!("write {path}"))?;
         changed.push(path.clone());
+        if g.m.files[path].package {
+            crate::isolated(&format!("sign {path}"), || secure::sign_new(g, path))?;
+        }
     }
     for path in &plan.pacnew {
         std::fs::remove_file(format!("{path}.pacnew"))?;
@@ -393,6 +463,18 @@ pub fn apply(_ctx: &Ctx, g: &Generation, plan: &Plan) -> Result<Vec<String>> {
         std::fs::remove_file(path).with_context(|| format!("delete {path}"))?;
         prune_dirs(path);
         changed.push(path.clone());
+    }
+    // The files that pacnix no longer writes leave the record, and a file that agreed already enters it.
+    let before = record.clone();
+    let gone: BTreeSet<String> = plan.deleted().into_iter().chain(plan.keep.iter().cloned()).collect();
+    record.retain(|p, _| !gone.contains(p));
+    for (path, spec) in g.m.files.iter().filter(|(_, s)| s.package) {
+        if !record.contains_key(path) && package_files::current(path, spec) {
+            record.insert(path.clone(), package_files::digest(&std::fs::read(path)?));
+        }
+    }
+    if record != before {
+        package_files::save(&record)?;
     }
     Ok(changed)
 }

@@ -15,7 +15,7 @@
     "/usr/lib/modules/*/modules.*" "/usr/share/info/dir" "/usr/lib/locale/locale-archive"
     "/usr/share/mime/**" "/usr/share/glib-2.0/schemas/gschemas.compiled" "/usr/share/icons/*/icon-theme.cache"
     "/usr/lib/gdk-pixbuf-2.0/*/loaders.cache" "/usr/lib/gio/modules/giomodule.cache" "/usr/lib/gtk-*/*/immodules.cache"
-    "/usr/share/applications/mimeinfo.cache" "/usr/lib/**/__pycache__" "/usr/share/**/__pycache__"
+    "/usr/share/applications/{mimeinfo,intent}.cache" "/usr/lib/**/__pycache__" "/usr/share/**/__pycache__"
     "/var/cache" "/var/log" "/var/lib/systemd" "/var/lib/dbus" "/var/lib/private" "/var/lib/machines" "/var/lib/portables"
     "/var/lib/lastlog" "/var/lib/libuuid" "/var/db/sudo" "/var/spool" "/var/lib/tpm2-tss" "/var/lib/polkit-1"
   ];

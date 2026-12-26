@@ -90,11 +90,32 @@ let
   failed = map (a: a.message) (lib.filter (a: !a.assertion) (cfg.assertions ++ lib.concatLists (lib.mapAttrsToList (user: hm: [{
     assertion = homePackages hm == [ ];
     message = "home.users.${user}: Home Manager installs these packages from Nix: ${toString (map lib.getName (homePackages hm))}. pacnix installs software only with pacman. Remove them from home.packages${lib.optionalString (packageOptions hm != [ ]) " and remove ${lib.concatStringsSep ", " (packageOptions hm)}"}, and declare them in packages.repo or packages.aur.";
-  }] ++ map (path: {
+  }] ++ lib.concatMap (option: map (path: {
     assertion = !(lib.any (f: f.enable && (f.target == path || lib.hasPrefix "${f.target}/" path || lib.hasPrefix "${path}/" f.target)) (lib.attrValues hm.config.home.file));
-    message = "home.toml.${user}.${path} conflicts with a Home Manager file. Declare each file once.";
-  }) (lib.attrNames (cfg.home.toml.${user} or { }))) homes)));
+    message = "home.${option}.${user}.${path} conflicts with a Home Manager file. Declare each file once.";
+  }) (lib.attrNames (cfg.home.${option}.${user} or { }))) [ "toml" "qsettings" ]) homes
+  ++ lib.mapAttrsToList (user: files: lib.concatLists (lib.mapAttrsToList (path: f: [
+    { assertion = !(cfg.home.toml ? ${user}.${path}); message = "home.qsettings.${user}.${path} is also in home.toml. Declare each file once."; }
+    {
+      assertion = lib.all (k: builtins.match "[^/]+(/[^/]+)*" k != null) (lib.attrNames f.settings);
+      message = "home.qsettings.${user}.${path}: use keys such as Name or Group/Name, without an empty part.";
+    }
+  ]) files)) cfg.home.qsettings)));
   storeName = path: lib.strings.sanitizeDerivationName (baseNameOf path);
+  packageFiles = lib.unique (lib.filter (s: s != null) (lib.mapAttrsToList (_: f: f.packageFile) cfg.files));
+  # The hook runs before zz-sbctl.hook, which signs the files that sbctl knows.
+  packageHook = builtins.toFile "95-pacnix-package-files.hook" ''
+    [Trigger]
+    Type = Path
+    Operation = Install
+    Operation = Upgrade
+    Operation = Remove
+    ${lib.concatMapStringsSep "\n" (s: "Target = ${lib.escape [ "\\" "*" "?" "[" ] (lib.removePrefix "/" s)}") packageFiles}
+    [Action]
+    Description = Updating the files that follow a package file...
+    When = PostTransaction
+    Exec = /usr/bin/pacnix refresh-package-files
+  '';
   manifest = {
     version = 1;
     packages = {
@@ -115,9 +136,14 @@ let
       source =
         if f.text != null then builtins.toFile (storeName path) f.text
         else if f.source != null then "${builtins.path { path = f.source; name = storeName path; }}"
+        else if f.packageFile != null then f.packageFile
         else "";
       inherit (f) target mode user group;
-    }) cfg.files;
+      package = f.packageFile != null;
+      desktop = f.desktopEntry;
+    }) cfg.files // lib.optionalAttrs (packageFiles != [ ]) {
+      "/etc/pacman.d/hooks/95-pacnix-package-files.hook" = { source = packageHook; target = null; mode = "0644"; user = "root"; group = "root"; };
+    };
     units = { enable = lib.unique cfg.units.enable; disable = lib.unique cfg.units.disable; mask = lib.unique cfg.units.mask; };
     users = {
       users = lib.mapAttrs (name: u: { inherit (u) uid group extraGroups shell home description; }) cfg.users.users;
@@ -127,6 +153,7 @@ let
     mounts = cfg.mounts;
     boot = {
       secureBoot = { inherit (cfg.boot.loader.systemd-boot.secureBoot) enable dbAdditions files; esp = cfg.boot.loader.efi.efiSysMountPoint; };
+      espDevice = lib.findFirst (d: d != null) null (map (fs: if fs.mountPoint == cfg.boot.loader.efi.efiSysMountPoint then fs.device else null) (lib.attrValues cfg.fileSystems));
       luks = lib.mapAttrs (name: d: { inherit (d) device recoveryKey; tpm2 = { inherit (d.tpm2) enable pcrs pin; }; }) cfg.boot.initrd.luks.devices;
     };
     claims = cfg.claims;
@@ -134,7 +161,7 @@ let
     # The claim patterns of the pacnix modules: the audit shows only the patterns of the configuration that match no path.
     audit.builtin = lib.unique (lib.concatMap (d: lib.optionals (lib.hasPrefix (toString ./modules) d.file) (lib.concatMap (c: c.system or [ ] ++ c.home or [ ]) (lib.attrValues d.value))) eval.options.claims.definitionsWithLocations);
     warnings = cfg.warnings ++ lib.concatLists (lib.mapAttrsToList (user: hm: map (w: "home.users.${user}: ${w}") hm.config.warnings) homes);
-    toml = cfg.home.toml;
+    inherit (cfg.home) toml qsettings;
     home = lib.mapAttrs (user: hm: {
       directory = hm.config.home.homeDirectory;
       drv = builtins.unsafeDiscardStringContext hm.activationPackage.drvPath;

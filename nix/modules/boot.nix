@@ -34,6 +34,8 @@ let
   other = k: lib.subtractLists [ (image k) ] ([ "/boot/initramfs-${k}.img" ]
     ++ lib.concatMap (d: [ "${d}/EFI/Linux/arch-${k}.efi" "${d}/EFI/Linux/arch-${k}-fallback.efi" ]) (lib.unique [ "/boot" "/efi" esp ]));
   presets = map (k: "/etc/mkinitcpio.d/${k}.preset") cfg.kernels;
+  # The EFI binaries of packages on the EFI system partition.
+  copies = lib.attrNames (lib.filterAttrs (path: f: f.packageFile != null && lib.hasPrefix "${esp}/" path && lib.hasSuffix ".efi" (lib.toLower path)) config.files);
   value = v: if lib.isBool v then lib.boolToString v else toString v;
   install =
     if grub.device != null then "grub-install --target=i386-pc ${grub.device}"
@@ -70,7 +72,7 @@ in
         enable = mkOption {
           type = types.bool;
           default = false;
-          description = "Secure Boot with the keys of this host. pacnix creates the keys with sbctl in /var/lib/sbctl, signs systemd-boot, the UKIs or kernels, the files that the loader entries on the EFI system partition boot and extraFiles, and enrolls the keys when the firmware is in Setup Mode. The pacman hooks of sbctl sign the files again after an update.";
+          description = "Secure Boot with the keys of this host. pacnix creates the keys with sbctl in /var/lib/sbctl, signs systemd-boot, the UKIs or kernels, the EFI binaries of files with packageFile on the EFI system partition, the files that the loader entries on the EFI system partition boot and extraFiles, and enrolls the keys when the firmware is in Setup Mode. The pacman hooks of sbctl sign the files again after an update.";
         };
         dbAdditions = mkOption {
           type = types.listOf (types.enum [ "microsoft" "firmware-builtin" "tpm-eventlog" ]);
@@ -144,7 +146,7 @@ in
       ];
       boot.loader.systemd-boot.secureBoot.files = lib.optionals sb.enable (
         map (f: { path = f; output = f; required = false; }) ([ "${esp}/EFI/systemd/systemd-bootx64.efi" "${esp}/EFI/BOOT/BOOTX64.EFI" ]
-          ++ map (k: if uki then image k else "/boot/vmlinuz-${k}") cfg.kernels)
+          ++ map (k: if uki then image k else "/boot/vmlinuz-${k}") cfg.kernels ++ copies)
         ++ map (f: { path = f; output = f; required = true; }) sb.extraFiles
         ++ [ { path = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"; output = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"; required = false; } ]);
     }
@@ -161,7 +163,7 @@ in
     (lib.mkIf (params != [ ]) {
       files."/etc/kernel/cmdline".text = "${toString params}\n";
     })
-    (lib.mkIf (sdboot.enable || grub.enable && grub.device == null) {
+    (lib.mkIf (sdboot.enable || grub.enable && grub.device == null || copies != [ ]) {
       mounts.${esp} = "vfat";
     })
     (lib.mkIf (loader && mkinitcpio) {

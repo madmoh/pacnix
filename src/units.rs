@@ -164,6 +164,8 @@ fn simulate(g: &Generation, old: &Generation, preset: &str, units: Option<&[Stri
         std::fs::create_dir_all(dst.parent().unwrap())?;
         match &spec.target {
             Some(link) => std::os::unix::fs::symlink(link, &dst)?,
+            // The package of a package file is not installed yet.
+            None if spec.package && !Path::new(&spec.source).exists() => {}
             None => std::fs::copy(&spec.source, &dst).map(|_| ())?,
         }
     }

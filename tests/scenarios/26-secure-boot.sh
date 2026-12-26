@@ -25,7 +25,8 @@
 # After a logged measurement, the key seals to the values that pacnix checked
 # and unseals. A TPM2 key without a PIN on PCRs 0 and 7 unlocks with no
 # prompt. Without the TPM2 declaration, the TPM2 key that pacnix enrolled goes, and sbctl stops signing the files that are not boot
-# files of the configuration. A TPM2 key that the user enrolls by hand and a
+# files of the configuration. The copy of an EFI binary of a package boots, and
+# pacnix signs each new version before it replaces the old one. A TPM2 key that the user enrolls by hand and a
 # file that the user saves in sbctl stay.
 size=(4 4096 1)
 source "$(dirname "$0")/../lib.sh"
@@ -201,6 +202,42 @@ check sbbox "sudo grep -aq \"$version\" /boot/EFI/systemd/systemd-bootx64.efi" "
 signed 6 "a boot file is not signed after the systemd-boot update"
 reboot_with "LUKS2 token PIN" 4321
 check sbbox 'bootctl status 2>/dev/null | grep -q "Product: systemd-boot $(pacman -Q systemd | cut -d" " -f2)"' "the updated systemd-boot does not run"
+empty_plan sbbox
+
+step "the copy of an EFI binary of a package is signed before it replaces the old one"
+copy=/boot/EFI/chain/refind_x64.efi
+scenario sbbox "{ $sb $luks packages.repo = [ \"refind\" ]; files = {
+  \"$copy\" = { packageFile = \"/usr/share/refind/refind_x64.efi\"; mode = null; };
+  \"/boot/EFI/chain/refind.conf\" = { mode = null; text = \"timeout 1\\ntextonly\\nscanfor manual\\nmenuentry Next {\\n  loader /EFI/systemd/systemd-bootx64.efi\\n}\\n\"; };
+  \"/boot/loader/entries/chain.conf\" = { mode = null; text = \"title Chain\\nefi /EFI/chain/refind_x64.efi\\n\"; };
+}; }"
+out=$(apply sbbox) || { echo "$out" | tail -20; fail "the apply of the copy failed"; }
+signed 7 "the new copy is not signed"
+empty_plan sbbox
+# The firmware starts the copy one time, and the copy starts systemd-boot.
+on sbbox 'sudo bootctl set-oneshot chain.conf' || fail "bootctl set-oneshot failed"
+reboot_with "LUKS2 token PIN" 4321
+check sbbox 'ls /sys/firmware/efi/efivars/PreviousBoot-* || sudo test -e /boot/EFI/chain/vars/PreviousBoot' "the firmware did not start the copy"
+# A different version of the package file: the strings of an EFI binary are UTF-16.
+on sbbox "sudo env LC_ALL=C sed -i 's/I\x00n\x00d/I\x00n\x00X/' /usr/share/refind/refind_x64.efi"
+before=$(on sbbox "sudo md5sum $copy")
+on sbbox 'sudo mv /var/lib/sbctl/keys/db /var/lib/sbctl/keys/db.off'
+if out=$(on sbbox 'sudo pacnix refresh-package-files 2>&1'); then fail "the hook replaced the copy without a signature"; fi
+on sbbox 'sudo mv /var/lib/sbctl/keys/db.off /var/lib/sbctl/keys/db'
+[[ $before == "$(on sbbox "sudo md5sum $copy")" ]] || fail "a failed signature changed the copy"
+check sbbox 'test -z "$(sudo find /boot -name "*.pacnix-new")"' "a temporary file stays"
+on sbbox 'sudo pacnix refresh-package-files' || fail "the hook failed"
+check sbbox "sudo env LC_ALL=C grep -aqP 'I\x00n\x00X' $copy" "the hook did not update the copy"
+signed 7 "the hook did not sign the copy"
+on sbbox 'sudo pacman -S --noconfirm refind >/dev/null 2>&1' || fail "the refind installation failed"
+refute sbbox "sudo env LC_ALL=C grep -aqP 'I\x00n\x00X' $copy" "the pacman hook did not update the copy"
+signed 7 "the pacman hook left the copy without a signature"
+empty_plan sbbox
+scenario sbbox "{ $sb $luks }"
+out=$(apply sbbox) || { echo "$out" | tail -20; fail "the removal of the copy failed"; }
+signed 6 "sbctl still signs the removed copy"
+check sbbox 'sudo test ! -e /boot/EFI/chain/refind_x64.efi && sudo sbctl sign-all -g' "the copy stays or the pacman hook of sbctl fails"
+on sbbox 'sudo rm -rf /boot/EFI/chain'
 empty_plan sbbox
 
 step "new Secure Boot keys change PCR 7, and the apply enrolls the TPM2 key again"

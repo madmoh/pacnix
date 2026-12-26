@@ -1,4 +1,4 @@
-use crate::{Ctx, ask, audit, cmd, files, forward, home, notes, packages, report, run_cmd, secure, trust, units, users};
+use crate::{Ctx, ask, audit, cmd, files, forward, home, notes, package_files, packages, report, run_cmd, secure, trust, units, users};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ pub struct Manifest {
     pub audit: AuditSpec,
     pub home: BTreeMap<String, Home>,
     pub toml: BTreeMap<String, BTreeMap<String, crate::home_toml::Spec>>,
+    pub qsettings: BTreeMap<String, BTreeMap<String, crate::home_toml::Spec>>,
     pub users: Accounts,
     pub mounts: BTreeMap<String, String>,
     pub boot: BootSpec,
@@ -56,6 +57,9 @@ pub struct NoteCheck {
 pub struct BootSpec {
     #[serde(rename = "secureBoot")]
     pub secure_boot: SecureBoot,
+    /// The declared device of the EFI system partition.
+    #[serde(rename = "espDevice")]
+    pub esp_device: Option<String>,
     pub luks: BTreeMap<String, Luks>,
 }
 
@@ -148,6 +152,11 @@ pub struct FileSpec {
     pub mode: Option<String>,
     pub user: String,
     pub group: String,
+    /// The source is a file of an installed package, which can change without the configuration.
+    #[serde(default)]
+    pub package: bool,
+    #[serde(default)]
+    pub desktop: Option<package_files::Desktop>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -330,6 +339,8 @@ pub fn history() -> Result<Vec<(u64, Generation)>> {
 
 pub struct Plan {
     pub target: Generation,
+    /// The active generation and an earlier one whose apply did not complete.
+    ledger: Vec<Generation>,
     pub packages: packages::Plan,
     pub users: users::Plan,
     pub files: files::Plan,
@@ -350,12 +361,12 @@ impl Plan {
         let packages = packages::plan(ctx, &target, &old)?;
         packages::check(ctx, &packages)?;
         let users = users::plan(&target, &old)?;
-        let files = files::plan(ctx, &target, &ledger)?;
+        let files = files::plan(&target, &ledger)?;
         let units = units::plan(&target, &old, false)?;
         let home = home::plan(&target)?;
         let secure = secure::plan(&target, &old)?;
         let data = audit::leftovers(&old, &target)?;
-        Ok(Plan { target, packages, users, files, units, home, secure, data })
+        Ok(Plan { target, ledger, packages, users, files, units, home, secure, data })
     }
 
     /// The items and lines of the plan, by kind of change: the noun and the verb of the last line of the run.
@@ -391,6 +402,19 @@ impl Plan {
         self.secure.print(&mut secure.1);
         data.1.extend(self.data.iter().map(|(f, paths)| (f.clone(), format!("Keep the data of removed feature {f} for pacnix audit: {}", paths.join(", ")))));
         s
+    }
+
+    /// Gives the changes to the last line of the run.
+    fn count(&self) {
+        // The last line names the target of a declared link.
+        let link = |p: String| match self.target.m.files.get(&p).and_then(|f| f.target.clone()) {
+            Some(t) => format!("{p} (link to {t})"),
+            None => p,
+        };
+        let mut kinds: Vec<_> = self.sections().into_iter().skip(1).map(|(kind, lines)| (kind, lines.into_iter().map(|l| link(l.0)).collect())).collect();
+        // The recovery keys of the start of the run left the plan.
+        kinds.push((("recovery key", "enrolled"), secure::recovered()));
+        report::planned(kinds);
     }
 
     /// The upgrade, the changes, the declared items that need no change, and a last line.
@@ -492,7 +516,7 @@ pub fn apply(ctx: &Ctx, show: bool, upgrade: bool, configure: bool) -> Result<()
     if upgrade {
         let news = (!crate::handoff::resumed()).then(|| std::thread::spawn(trust::news));
         if let Some(b) = &before {
-            files::check(ctx, &b.target, &b.files)?;
+            files::check(&b.target, &b.files)?;
         }
         let builds = packages::upgrade_builds(&target, before.as_ref().map(|b| &b.packages))?;
         let fetched = match &before {
@@ -517,7 +541,7 @@ pub fn apply(ctx: &Ctx, show: bool, upgrade: bool, configure: bool) -> Result<()
             return Err(e.context("the system upgrade is done, and the configuration is not applied"));
         }
     } else if let Some(b) = before {
-        files::check(ctx, &b.target, &b.files)?;
+        files::check(&b.target, &b.files)?;
         let fetched = packages::fetch_builds(&b.target, &b.packages)?;
         plan = Some((b, fetched));
     }
@@ -565,24 +589,16 @@ fn activate(ctx: &Ctx, target: Generation, plan: Option<(Plan, packages::Builds)
         Some(plan) => plan,
         None => {
             let plan = Plan::compute(ctx, target)?;
-            files::check(ctx, &plan.target, &plan.files)?;
+            files::check(&plan.target, &plan.files)?;
             let builds = packages::fetch_builds(&plan.target, &plan.packages)?;
             (plan, builds)
         }
     };
     report::notices(&builds.asks);
     preflight(&mut plan)?;
-    // The last line names the target of a declared link.
-    let link = |p: String| match plan.target.m.files.get(&p).and_then(|f| f.target.clone()) {
-        Some(t) => format!("{p} (link to {t})"),
-        None => p,
-    };
     let p = &plan.target.m.packages;
     report::declared(p.repo.iter().chain(&p.aur).chain(p.local.keys()).cloned().collect());
-    let mut kinds: Vec<_> = plan.sections().into_iter().skip(1).map(|(kind, lines)| (kind, lines.into_iter().map(|l| link(l.0)).collect())).collect();
-    // The recovery keys of the start of the run left the plan.
-    kinds.push((("recovery key", "enrolled"), secure::recovered()));
-    report::planned(kinds);
+    plan.count();
     report::changing();
     let current = std::fs::canonicalize(PENDING).ok();
     if current.as_deref() != Some(Path::new(&plan.target.path)) {
@@ -596,7 +612,15 @@ fn activate(ctx: &Ctx, target: Generation, plan: Option<(Plan, packages::Builds)
     packages::apply(&plan.packages, &skip)?;
     packages::discard(&plan.target)?;
     users::apply(&plan.users)?;
-    let changed = files::apply(ctx, &plan.target, &plan.files)?;
+    let lock = package_files::lock()?;
+    // The package step can bring, change or remove the package files that declared files follow.
+    if std::iter::once(&plan.target).chain(&plan.ledger).any(files::follow_packages) {
+        plan.files = files::plan(&plan.target, &plan.ledger)?;
+        files::check(&plan.target, &plan.files)?;
+        plan.count();
+    }
+    let changed = files::apply(&plan.target, &plan.files)?;
+    drop(lock);
     files::run_triggers(&plan.files, &changed)?;
     secure::apply(&plan.target, &plan.secure)?;
     units::apply(&plan.units, &changed)?;
@@ -645,10 +669,19 @@ pub fn uninstall() -> Result<()> {
         asks.push(format!("Delete the users {} and the groups {}.", users.join(" "), groups.join(" ")));
     }
     asks.extend(key.iter().map(|k| format!("Delete the key {k} of packages.server in the pacman keyring.")));
-    let removals = if remove.is_empty() { vec![] } else { vec![format!("Remove {}: {}.", crate::count(remove.len(), "package"), remove.join(" "))] };
+    let mut removals = if remove.is_empty() { vec![] } else { vec![format!("Remove {}: {}.", crate::count(remove.len(), "package"), remove.join(" "))] };
+    // The hook runs pacnix: the files that follow a package file stay without updates.
+    let hook = files::follow_packages(&current) && Path::new(package_files::HOOK).exists();
+    if hook {
+        removals.push(format!("Delete the pacman hook {}, which updates files with pacnix.", package_files::HOOK));
+    }
     let delete = ask(&removals, &asks)?;
     report::changing();
     home::detach(&current)?;
+    if hook {
+        std::fs::remove_file(package_files::HOOK)?;
+        files::prune_dirs(package_files::HOOK);
+    }
     packages::uninstall(&remove)?;
     if delete {
         audit::delete(&target, &data)?;

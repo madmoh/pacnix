@@ -615,7 +615,10 @@ pub fn passed(step: &str) -> bool {
 /// also when this run stops later. Returns false.
 pub fn failure(step: &str, reason: &str) -> bool {
     say!("• Error: {step}: {reason}");
-    say!("• The apply continues without this step.");
+    // A pacman hook has no run.
+    if RUN.lock().unwrap().is_some() {
+        say!("• The apply continues without this step.");
+    }
     FAILED.lock().unwrap().push(step.to_string());
     let mut steps = retries();
     if steps.insert(step.to_string()) {

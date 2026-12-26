@@ -1,6 +1,6 @@
 { lib, ... }:
 {
-  imports = [ ./packages.nix ./files.nix ./units.nix ./state.nix ./arch.nix ./users.nix ./filesystems.nix ./boot.nix ./system.nix ./notes.nix ];
+  imports = [ ./packages.nix ./files.nix ./desktop.nix ./units.nix ./state.nix ./arch.nix ./users.nix ./filesystems.nix ./boot.nix ./system.nix ./notes.nix ];
   options = {
     assertions = lib.mkOption {
       type = lib.types.listOf lib.types.unspecified;
@@ -27,6 +27,17 @@
             default = { };
             description = "Unique string field for each top-level array of tables. Other arrays are complete values.";
           };
+        };
+      }));
+    };
+    home.qsettings = lib.mkOption {
+      default = { };
+      description = "Selected settings in INI files of QSettings of Qt, by user and path relative to the home directory.";
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.submodule {
+        options.settings = lib.mkOption {
+          type = let scalar = lib.types.oneOf [ lib.types.str lib.types.bool lib.types.int lib.types.float ]; in lib.types.attrsOf (lib.types.nullOr (lib.types.either scalar (lib.types.listOf scalar)));
+          example = { SingleInstance = true; "GUI/Theme" = "dark"; };
+          description = "Set values by the key that the application gives to QSettings, for example GUI/Theme. Use null to remove a key. Apply keeps the other lines. Without the declaration, a value that pacnix set goes back to the value from before pacnix, or goes away.";
         };
       }));
     };

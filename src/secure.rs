@@ -95,9 +95,8 @@ fn unsigned(g: &Generation) -> Vec<(String, String)> {
 /// list-files does not show.
 fn forgotten(g: &Generation) -> Vec<String> {
     let files = boot_files(g);
-    let saved: BTreeMap<String, serde_json::Value> = std::fs::read("/var/lib/sbctl/files.json").ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let ours = saved_by_pacnix();
-    saved.into_keys().filter(|f| ours.contains(f) && !files.iter().any(|(p, _)| p == f)).collect()
+    saved().into_keys().filter(|f| ours.contains(f) && !files.iter().any(|(p, _)| p == f)).collect()
 }
 
 /// The files that pacnix saved in the database of sbctl. A file that the user saved stays.
@@ -110,6 +109,54 @@ fn saved_by_pacnix() -> BTreeSet<String> {
 fn save_saved(list: &BTreeSet<String>) -> Result<()> {
     std::fs::create_dir_all("/var/lib/pacnix")?;
     Ok(std::fs::write(SAVED, serde_json::to_vec(list)?)?)
+}
+
+/// The files in the database of sbctl by path, also files that do not exist.
+fn saved() -> BTreeMap<String, serde_json::Value> {
+    std::fs::read("/var/lib/sbctl/files.json").ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Whether pacnix signs a file: Secure Boot is declared and the file is a boot file.
+fn signs(g: &Generation, path: &str) -> bool {
+    let sb = &g.m.boot.secure_boot;
+    sb.enable && sb.files.iter().any(|f| f.path == path)
+}
+
+/// Signs the temporary file of a boot file before it replaces the old one, so
+/// that the firmware always finds a signed file. sbctl does not save a file
+/// that is signed already, thus `sign_new` signs a file that sbctl does not know.
+pub fn sign_staged(g: &Generation, path: &str, temporary: &Path) -> Result<()> {
+    if !signs(g, path) || !saved().contains_key(path) {
+        return Ok(());
+    }
+    let before = std::fs::read(temporary)?;
+    run_cmd(sbctl(&["sign"]).arg(temporary))?;
+    if std::fs::read(temporary)? == before {
+        bail!("sbctl did not sign it.");
+    }
+    Ok(())
+}
+
+/// Signs a new boot file at its place and saves it in the database of sbctl.
+/// Without the keys of this host, `apply` creates them and signs the file.
+pub fn sign_new(g: &Generation, path: &str) -> Result<()> {
+    if !signs(g, path) || saved().contains_key(path) || !Path::new(KEYS).join("db/db.key").exists() {
+        return Ok(());
+    }
+    sign(path, path)
+}
+
+/// Signs a boot file to its output and saves it in the database of sbctl.
+fn sign(path: &str, out: &str) -> Result<()> {
+    report::progress(&format!("Signing boot file {path}"));
+    let mut c = sbctl(&["sign", "--save"]);
+    if path != out {
+        c.args(["--output", out]);
+    }
+    run_cmd(c.arg(path))?;
+    let mut ours = saved_by_pacnix();
+    ours.insert(path.to_string());
+    save_saved(&ours)
 }
 
 fn executable(path: &str) -> bool {
@@ -380,15 +427,7 @@ pub fn apply(g: &Generation, plan: &Plan) -> Result<()> {
             run_cmd(sbctl(&["create-keys"]))?;
         }
         for (path, out) in unsigned(g) {
-            report::progress(&format!("Signing boot file {path}"));
-            let mut c = sbctl(&["sign", "--save"]);
-            if path != out {
-                c.args(["--output", &out]);
-            }
-            run_cmd(c.arg(&path))?;
-            let mut ours = saved_by_pacnix();
-            ours.insert(path);
-            save_saved(&ours)?;
+            sign(&path, &out)?;
         }
         for path in forgotten(g) {
             report::progress(&format!("Removing {path} from the list of files to sign"));

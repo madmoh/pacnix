@@ -15,7 +15,9 @@ mod handoff;
 mod home;
 mod home_toml;
 mod notes;
+mod package_files;
 mod packages;
+mod qsettings;
 mod report;
 mod secure;
 mod trust;
@@ -56,6 +58,9 @@ enum Verb {
     /// The pacman hook pkg/removal.hook: the names of the packages come on standard input
     #[command(hide = true)]
     RecordRemoval,
+    /// The pacman hook of nix/lib.nix: writes the files that follow a package file again
+    #[command(hide = true)]
+    RefreshPackageFiles,
 }
 
 impl Verb {
@@ -65,6 +70,7 @@ impl Verb {
             Verb::Audit => "audit",
             Verb::Uninstall => "uninstall",
             Verb::RecordRemoval => "record-removal",
+            Verb::RefreshPackageFiles => "refresh-package-files",
         }
     }
 }
@@ -98,6 +104,13 @@ fn main() {
         let result = std::io::stdin().read_to_string(&mut names).map_err(anyhow::Error::from).and_then(|_| audit::record(&names.split_whitespace().collect::<Vec<_>>()));
         if let Err(e) = &result {
             eprintln!("error: pacnix could not record the removed packages: {e:#}");
+        }
+        std::process::exit(result.is_err() as i32);
+    }
+    if let Verb::RefreshPackageFiles = cli.verb {
+        let result = package_files::refresh();
+        if let Err(e) = &result {
+            esay!("• Error: {e:#}");
         }
         std::process::exit(result.is_err() as i32);
     }
@@ -157,7 +170,7 @@ fn run(cli: Cli) -> Result<()> {
         Verb::Apply(a) => resilient(!a.no_upgrade, || generation::apply(&ctx, !a.no_plan, !a.no_upgrade, !a.no_config)),
         Verb::Audit => audit::audit(&ctx),
         Verb::Uninstall => resilient(false, generation::uninstall),
-        Verb::RecordRemoval => unreachable!("main runs the pacman hook before the lock"),
+        Verb::RecordRemoval | Verb::RefreshPackageFiles => unreachable!("main runs the pacman hooks before the lock"),
     }
 }
 
